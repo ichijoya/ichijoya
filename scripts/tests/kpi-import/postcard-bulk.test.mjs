@@ -271,6 +271,21 @@ section("4b. アンケート読み込み: はっきり読めたものはその�
   // 低い点数・本部の社員に当たった工事担当は人が見る
   db.documents.push(doc("d_low", ex({ postcardNo: "14701", orderNumber: "", salesName: "山田", craftsmanName: "山田", finishScore: 2 })), doc("d_hq", ex({ postcardNo: "14702", orderNumber: "", salesName: "山田", craftsmanName: "上野" })));
   eq([AU.settlePostcard(db, admin, get("d_low")).row.fix, AU.settlePostcard(db, admin, get("d_hq")).row.fix], [["scores"], ["delivery"]], "低い点数・本部の社員に当たった工事担当は確かめる");
+  // ○のない設問は 3・すべて 1 + 次も頼みたい はすべて 5 に直して、確認なしで登録する (お客様のご要望 2026-12-25)
+  {
+    const SC = await imp("lib/survey-score.ts");
+    const ruled = (id, no, scores, again) => {
+      const f = SC.applySurveyScoreRules({ ...scores, wouldUseAgain: again });
+      db.documents.push(doc(id, ex({ postcardNo: no, orderNumber: "", salesName: "山田", craftsmanName: "山田", ...f.scores, wouldUseAgain: again, _aiWarnings: f.warnings })));
+      const r = AU.settlePostcard(db, admin, get(id));
+      const v = db.surveys.find((x) => x.documentId === id || x.postcardNo === no);
+      return [r.outcome, v ? [v.phoneScore, v.salesScore, v.craftsmanScore, v.finishScore].join("") : ""];
+    };
+    const ones = { phoneScore: 1, salesScore: 1, craftsmanScore: 1, finishScore: 1 };
+    eq(ruled("d_blank", "14721", { salesScore: 5, craftsmanScore: 4 }, "はい"), ["registered", "3543"], "○のない設問は 3 で、確認なしで登録する");
+    eq(ruled("d_ones", "14722", ones, "はい"), ["registered", "5555"], "すべて 1 で次も頼みたいに○: すべて 5 で、確認なしで登録する");
+    eq(ruled("d_ones_no", "14723", ones, "いいえ"), ["check", ""], "すべて 1 で次も頼みたいに○がなければ直さず、人が確かめる");
+  }
   // 番号の書き方だけの違いでは確かめない
   const w = (a, b) => `写真の中では No.${a} に見えたはがきを、No.${b} と読みました。元の写真と見比べてください。`;
   eq([SB.harmlessNoMismatch(w("H8-59", "H859"), false), SB.harmlessNoMismatch(w("7698", "T698"), false), SB.harmlessNoMismatch(w("H1295", "H1299"), true), SB.harmlessNoMismatch(w("H1337", "H1377"), false)], [true, true, true, false], "No. の見え方の違い: 書き方・T と 7・受注と合う番号は確かめない、数字が違えば確かめる");

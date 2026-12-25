@@ -8,12 +8,18 @@ import { billMeta, billState, findNotice, isBillInboxDoc, rememberSender, setNot
 import { billService } from "@/lib/bills/mail-kind";
 import { allocationOfDoc } from "@/lib/bills/auto";
 import { learnFromPurchase } from "@/lib/bills/learn-lines";
+import { toDateKey } from "@/lib/format";
+import { splitPurchase } from "@/lib/payables/ap-ops";
+import { prepareMonthEnd } from "@/lib/payables/month-end-prepare";
+import { payPurchase } from "@/lib/payables/pay";
 
 type Op =
   | { op: "account"; purchase: string; account?: string; taxAmount?: number; reason: string }
   | { op: "supplier"; document: string; supplierId: string; reason: string }
   | { op: "discard"; document: string; reason: string }
-  | { op: "skip-notice"; notice: string; reason: string };
+  | { op: "skip-notice"; notice: string; reason: string }
+  | { op: "prepare"; month: string; reason: string }
+  | { op: "pay"; purchase: string; date: string; amount?: number; reason: string };
 
 const FIXABLE = new Set(["received", "disputed", "submitted", "approved"]);
 
@@ -23,6 +29,8 @@ const FIXABLE = new Set(["received", "disputed", "submitted", "approved"]);
  * - supplier: 受信箱の請求書の仕入先 (画面の「仕入先を選ぶ」と同じく差出人を覚える。自動登録はしない = 今月末の支払の「支払の準備」で登録)
  * - discard: 受信箱の請求書の破棄 (証憑は残す)
  * - skip-notice: Web の請求書のお知らせを「対応不要」に
+ * - prepare: 今月末の支払の「支払の準備をする」(受信箱の請求書の登録・支払の承認。お客様が銀行で振り込んだあとの記録 2026-12-25)
+ * - pay: 都度振込で払った仕入請求書を支払完了に。amount が請求額より少なければ一部支払 (残りは支払待ち)。purchase = ID・番号・「仕入先名@請求日」
  * 本文 (JSON) = { ops: Op[] }。どれも reason が必須。既定は確認だけ、apply=1 で書く。変更履歴の操作者はシステム。済んだ操作は飛ばす (何度送っても同じ)
  */
 export async function apOpsFix(url: URL, req: Request) {
@@ -100,13 +108,45 @@ export async function apOpsFix(url: URL, req: Request) {
         }
         return { op: o.op, target: n.subject };
       }
-      return { op: (o as { op: string }).op, problem: "op は account・supplier・discard・skip-notice" };
+      // prepare・pay は前の操作の結果を使うので、確認のときも写しの上で実際に行う (確認の db は structuredClone)
+      if (o.op === "prepare") {
+        if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(String(o.month))) return { op: o.op, problem: "month (YYYY-MM) を入れてください" };
+        const x = prepareMonthEnd(db, { id: SYSTEM_USER, role: "admin" }, o.month, toDateKey(new Date()), now);
+        return { op: o.op, target: o.month, done: !(x.registered.length + x.carries.length + x.fixed.length + x.approved.length), registered: x.registered.map((v) => [v.number, v.amount, v.pending]), carries: x.carries, fixed: x.fixed, approved: x.approved.length, skipped: x.skipped, ...(x.skipped.length ? { problem: `登録できない請求書が ${x.skipped.length} 通あります` } : {}) };
+      }
+      if (o.op === "pay") {
+        const [name, invoiceDate] = String(o.purchase).split("@");
+        const hit = db.purchases.filter((p) => p.id === o.purchase || p.number === o.purchase || (invoiceDate && p.invoiceDate === invoiceDate && p.status !== "rejected" && db.suppliers.find((s) => s.id === p.supplierId)?.name === name));
+        // 同じ振込をもう一度送ったとき (一部支払で分けたあとは 2 枚に当たる)
+        const same = hit.find((p) => p.status === "paid" && p.paidAt === o.date && p.payMethod === "transfer" && p.amount === (o.amount ?? p.amount));
+        if (same) return { op: o.op, target: same.number, done: true };
+        if (hit.length !== 1) return { op: o.op, target: o.purchase, problem: hit.length ? "仕入請求書が 1 枚に決まりません" : "仕入請求書が見つかりません" };
+        const p = hit[0];
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(String(o.date)) || o.date > toDateKey(new Date())) return { op: o.op, target: p.number, problem: "date は今日までの日付 (YYYY-MM-DD)" };
+        const part = o.amount ?? p.amount;
+        let rest: { number: string; amount: number } | undefined;
+        if (part !== p.amount) {
+          const sp = splitPurchase(db, SYSTEM_USER, p.id, part, { reason, source: "form" });
+          if (sp.error) return { op: o.op, target: p.number, problem: sp.error };
+          rest = { number: sp.remainder!.number, amount: sp.remainder!.amount };
+        }
+        const x = payPurchase(db, SYSTEM_USER, p.id, { paidAt: o.date, method: "transfer", reference: reason });
+        if (x.error) return { op: o.op, target: p.number, problem: x.error };
+        return { op: o.op, target: p.number, paid: part, date: o.date, ...(rest ? { rest } : {}) };
+      }
+      return { op: (o as { op: string }).op, problem: "op は account・supplier・discard・skip-notice・prepare・pay" };
     });
   };
 
   const preview = run(structuredClone(await syncDb()), false);
   const problems = preview.filter((r) => "problem" in r && r.problem);
   if (url.searchParams.get("apply") !== "1" || problems.length) return NextResponse.json({ ok: !problems.length, applied: false, preview, problems });
-  const done = await mutate((db) => run(db, true));
+  const done = await mutate((db) => {
+    const x = run(db, true);
+    // 確認のあとに記録が変わって断られたら、何も書かない
+    const ng = x.find((v) => "problem" in v && v.problem);
+    if (ng) throw new Error(`${ng.op}: ${"problem" in ng ? ng.problem : ""}`);
+    return x;
+  });
   return NextResponse.json({ ok: true, applied: true, done, at: nowIso() });
 }

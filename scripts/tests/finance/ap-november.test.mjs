@@ -294,6 +294,9 @@ let statement;
   ], "1 件 3 行 (カナ名・金融機関・金額 / No. / 漢字名・支店・口座) を読む");
   eq(statement.totals, { count: 4, pay: 78000, amount: 77835, fee: 825, feeOurs: 660, feeTheirs: 165 }, "合計の欄");
   eq([statement.sender.code, statement.sender.bankCode, statement.sender.branchCode, statement.sender.number], ["1234567890", "0999", "123", "7654321"], "依頼人 (振込元) の口座");
+  // 2 ページ目は「負担」が口座の行の終わりに付く (銀行の明細 2026-12-25)
+  const tail = TS.parseTransferStatementText(STATEMENT_TEXT().split("\n").map((l) => (/^\s+\d\s+負担$/.test(l) ? l.replace(/\s+負担$/, "") : /電信振込$/.test(l) ? `${l}          負担` : l)).join("\n"));
+  eq([tail.rows.length, tail.rows.map((x) => x.number), tail.problems], [4, statement.rows.map((x) => x.number), []], "「負担」が口座番号の行に付いていても読める");
   const bad = TS.parseTransferStatementText(STATEMENT_TEXT({ pay: "79,000" }));
   ok(bad.problems.some((p) => /支払金額の合計 78,000 円 が、明細の合計欄 79,000 円/.test(p)), "合計が合わなければ知らせる");
   ok(/確かめが合いません/.test(TS.planStatement(makeDb(), bad).blocked ?? ""), "合わない明細は記録しない");

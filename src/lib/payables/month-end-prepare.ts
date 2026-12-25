@@ -199,7 +199,8 @@ export function prepareMonthEnd(db: Database, user: Pick<User, "id" | "role">, m
         const cf = addCarryPurchase(db, user, c, { storeId: store, account: linkTo?.account ?? "仕入高", invoiceNo: f.invoiceNo, refText: `請求書 ${f.invoiceNo ?? d.fileName}`, documentId: d.id }, now);
         requestAndApprove(db, cf, user, now, result);
         result.carries.push({ number: cf.number, amount: cf.amount });
-        linkTo ??= cf;
+        // 当月分の支払日が来月以降 (翌々月末払いなど) なら、請求書は受信箱に残す (繰越だけを登録して登録済みにすると、当月分が来月の一覧から消える)
+        if (t.bills.includes(docId) || !(f.carry.current > 0)) linkTo ??= cf;
       }
     }
     if (linkTo) {

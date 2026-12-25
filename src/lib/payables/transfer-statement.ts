@@ -76,7 +76,7 @@ const ymd = (y: number, m: number, d: number) => `${y}-${String(m).padStart(2, "
 
 // 名前付きの組 (?<名前>) は tsconfig の target (ES2017) の正規表現の文字では書けないので RegExp で作る (サーバーの Node は読める)
 const ROW_A = new RegExp(String.raw`^\s*(?<kana>\S.*?)\s+(?<bank>\d{4})\s+(?<bankName>\S+)\s+(?:(?<c1>\d{10})\s+)?(?:(?<c2>\d{10})\s+)?(?:(?<edi>\S.*?)\s+)?(?<pay>[\d,]+)円\s+(?<amt>[\d,]+)円\s+(?<bearer>当方|先方)\s*(?:負担\s*)?(?<fee>[\d,]+)円\s*$`);
-const ROW_C = new RegExp(String.raw`^\s*(?:(?<kanji>\S.*?)\s+)?(?<branch>\d{3})\s+(?<branchName>\S+)\s+(?<type>普通預金|当座預金|貯蓄預金|納税準備預金|普通|当座|貯蓄|その他)\s+(?<num>\d{1,7})(?:\s+(?<kind>電信振込|文書振込))?\s*$`);
+const ROW_C = new RegExp(String.raw`^\s*(?:(?<kanji>\S.*?)\s+)?(?<branch>\d{3})\s+(?<branchName>\S+)\s+(?<type>普通預金|当座預金|貯蓄預金|納税準備預金|普通|当座|貯蓄|その他)\s+(?<num>\d{1,7})(?:\s+(?<kind>電信振込|文書振込))?(?:\s+負担)?\s*$`);
 const ROW_NO = /^\s*(\d{1,5})\s*(?:負担)?\s*$/;
 
 /**

@@ -237,6 +237,9 @@ section("3. 支払の準備 (prepareMonthEnd)");
   const plan = ME.monthEndPlan(db, "2026-12", "2026-12-19");
   ok(plan.suppliers.find((x) => x.supplierId === "s2")?.ready && plan.suppliers.find((x) => x.supplierId === "s1")?.ready, "準備のあとは支払承認済み");
   eq(ME.prepareTargets(plan).bills.length + ME.prepareTargets(plan).carries.length, 0, "2 回押しても登録は増えない");
+  // 翌々月払いの当月分: 繰越だけを登録しても、請求書は受信箱に残り、来月末の一覧に出る (2026-12-25)
+  ok(!db.documents.find((d) => d.id === "d_s1")?.linkedId, "当月分が来月以降の請求書は受信箱に残す");
+  eq(ME.monthEndPlan(db, "2027-01", "2027-01-20").suppliers.find((x) => x.supplierId === "s1")?.items.map((i) => i.amount), [700000, 250000], "翌々月払いの当月分は、準備のあとも来月末の一覧に出る (まだ払っていない繰越と一緒に)");
   const cands = TR.transferCandidates(db, "2026-12");
   const sel = cands.flatMap((c) => c.invoices.filter((i) => i.selectable).map((i) => i.id));
   ok(sel.includes(cf.id) && sel.includes(s2bill.id) && sel.includes("p_late"), "総合振込のタブで選べる");
@@ -356,6 +359,27 @@ section("5. 画面の操作 (actions)");
   const p = db.purchases.find((x) => x.id === id);
   r = await act(admin, () => A_PUR.updatePurchaseAllocation(id, form({ account: p.account, splits: JSON.stringify(p.splits ?? [{ storeId: p.storeId, account: p.account, amount: p.amount }]) })));
   ok(!MP.allocPending(store.getDb().settings)[id], `内訳を変えずに保存しても「確定」として印を外す (${r.msg ?? r.err})`);
+}
+
+section("5. 銀行で振り込んだあとの記録 (data-fix ap-ops の prepare・pay)");
+{
+  const { apOpsFix } = await imp("lib/data-fix/ap-1222.ts");
+  const today = new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Tokyo" }).format(new Date());
+  await store.mutate((db) => {
+    db.purchases.push({ id: "p_part", number: "AP-2026-9001", supplierId: "s1", storeId: "hq", invoiceDate: "2026-10-31", dueDate: "2026-12-31", amount: 770000, taxAmount: 70000, description: "", status: "approved", source: "manual", registeredBy: "u_admin", createdAt: "2026-12-01T00:00:00.000Z", updatedAt: "2026-12-01T00:00:00.000Z" });
+  });
+  const call = async (ops, apply) => {
+    const url = new URL(`http://x/?task=ap-ops${apply ? "&apply=1" : ""}`);
+    return (await apOpsFix(url, new Request(url, { method: "POST", body: JSON.stringify({ ops }) }))).json();
+  };
+  const op = { op: "pay", purchase: "AP-2026-9001", date: today, amount: 220000, reason: "不足分を都度振込" };
+  const pre = await call([op], false);
+  eq([pre.applied, pre.preview[0].rest?.amount, store.getDb().purchases.find((p) => p.id === "p_part").status], [false, 550000, "approved"], "確認では書かない");
+  await call([op], true);
+  const again = await call([op], true);
+  const parts = store.getDb().purchases.filter((p) => p.number.startsWith("AP-2026-9001"));
+  eq([parts.map((p) => [p.amount, p.status]), again.done?.[0]?.done], [[[220000, "paid"], [550000, "approved"]], true], "一部だけ都度振込で支払完了・残りは支払待ち・もう一度送っても重ねない");
+  ok((await call([{ ...op, purchase: parts[1]?.number, amount: undefined, date: "2099-01-01" }], true)).problems?.length === 1, "これからの日付では支払完了にしない");
 }
 
 console.log(`\n${pass} passed, ${fails.length} failed`);
