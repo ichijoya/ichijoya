@@ -27,7 +27,7 @@ import { supplierBySender } from "@/lib/bills/senders";
  * - 通知 (やりとり履歴・ベル) は、管理者が 設定 → 外部連携・AI で「メールの受信を通知する」をオンにしたときだけ (settings の inbound_settings.mailEnabled)。
  *   表示するのは登録した差出人 (お客様・仕入先・協力業者・「メールを表示する差出人」の一覧・社員) のメールだけ。登録のない差出人・自社のドメインの
  *   なりすましは記録しない (mail-record.ts・senders.ts。お客様のご質問 2026-12-10「■15」)
- * - ホームページのお問い合わせのフォームのメールは、問合せ登録の確認待ちに取り込む (web-form.ts。inbound_settings.formMail = 既定オン。通知がオフでも動く)
+ * - ホームページのお問い合わせのフォームのメールは、問い合わせ一覧に取り込む (web-form.ts。inbound_settings.formMail = 既定オン。通知がオフでも動く)
  * - 協力業者様の見積書の取り込み (inbound_settings.quoteMail。既定はオン) だけのときは、メールを記録せず、見積書のメールだけを取り込む
  * - 動くきっかけ: 画面の 1 分ごとの /api/notifications/summary (2 分に 1 回まで・応答は待たない) と定期の /api/cron/inbound-mail
  * - 最初の 1 回は直近 24 時間 (20 通まで) を読み、そのあとは前回より新しい UID だけ。UIDVALIDITY が変わったら起点を作り直す
@@ -278,7 +278,7 @@ export async function pollInboundMail(opts: { force?: boolean } = {}): Promise<M
             const fileNames = attachmentNames(m.bodyStructure);
             parsed.push({ uid: m.uid, at, mail, auth, ident, spam: tag.spam, fileNames });
             const fromSelf = selfAddresses(cfg).some((a) => a.toLowerCase() === (mail.fromAddress ?? "").trim().toLowerCase());
-            // ホームページのお問い合わせのフォーム → 問合せ登録の確認待ち (ほかの取り込み・通知には重ねない)
+            // ホームページのお問い合わせのフォーム → 問い合わせ一覧 (ほかの取り込み・通知には重ねない)
             if (formOn && !baseline && !fromSelf && isWebFormMail(mail, ownDomains, auth.result)) {
               formUids.add(m.uid);
               formJobs.push({ sourceKey: `mail_${uidValidity}_${m.uid}`, mailKey: ident, receivedAt: at, fromAddress: mail.fromAddress, replyTo: p.replyTo?.value?.[0]?.address, subject: mail.subject, text: (mail.text ?? "").slice(0, 20000), ...(tag.spam ? { junk: true } : {}) });

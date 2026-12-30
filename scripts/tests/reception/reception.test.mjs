@@ -234,12 +234,14 @@ let docId = "";
   ok(r.path?.startsWith("/inquiries/reception/") && r.msg?.includes("読み取りました"), "文章を取り込むと受付の確認の画面へ");
   docId = r.path.split("/").pop();
   const doc = db().documents.find((d) => d.id === docId);
-  ok(doc && doc.kind === "reception" && doc.status === "extracted" && doc.storeId === "koshi", "受付 (kind = reception) が確認待ちで入る");
+  ok(doc && doc.kind === "reception" && doc.status === "extracted" && doc.storeId === "koshi", "受付 (kind = reception) に読み取った内容を残す");
   const meta = R.receptionMetaOf(doc);
   eq([meta.source, meta.channel], ["voice", "mobile"], "入り方 = 話して入力・入口 = 担当者の携帯");
   eq(R.receptionFieldsOf(doc).phone, "090-8101-0001", "AI なしでも電話番号を読む");
-  ok(R.pendingReceptionCount(db(), koshiStaff) >= 1, "確認待ちの件数 (ヘッダーのバッジ) に入る");
-  eq(R.pendingReceptionCount(db(), db().users.find((u) => u.active && u.storeId === "nishi" && u.role === "store_staff")), 0, "ほかの店舗の社員の件数には入らない");
+  // お客様のご要望 2026-12-30: 確認待ちの区分をやめ、読み取った時点で問い合わせ一覧に入れる
+  const draft = db().inquiries.find((i) => i.id === doc.linkedId);
+  eq([doc.linkedType, draft?.status, draft?.channel, draft?.storeId, draft?.sourceRef, draft?.customerId], ["inquiry", "new", "mobile", "koshi", `reception:${docId}`, undefined], "読み取った時点で問い合わせ一覧に「未対応」で入る");
+  ok(r.msg?.includes(draft?.number ?? "-"), "知らせに問い合わせ番号");
 
   const short = await act(koshiStaff, () => actions.createReception(form({ source: "text", text: "あ" })));
   ok(short.err?.includes("受付の内容"), "内容が短すぎるときは断る");
@@ -255,13 +257,13 @@ let docId = "";
   ok(noMedia.err?.includes("媒体"), "媒体がないと問い合わせにしない");
   // お客様を決めずに問い合わせは登録しない → 最初に紐付ける (お客様のご要望 2026-11-25「問い合わせ登録時の顧客登録・紐付け」)
   const noCust = await act(koshiStaff, () => actions.registerReception(form({ id: docId, intent: "inquiry", customerName: "受付 一郎", summary: "洋室に琉球畳", media: "flyer", confirmedUncertain: "on" })));
-  ok(/先に上の「お客様・案件の確認」/.test(noCust.err ?? ""), "お客様が決まっていないと問い合わせにしない");
+  ok(/お客様を選んでください/.test(noCust.err ?? ""), "お客様を選んでいないと登録を終えない (その場で知らせる)");
   const link = await act(koshiStaff, () => actions.registerReception(form({ id: docId, quick: "link:cust_rc1", customerName: "受付 一郎", phone: "090-8101-0001", summary: "洋室に琉球畳" })));
   ok(/紐付けました/.test(link.msg ?? "") && R.receptionMetaOf(db().documents.find((d) => d.id === docId)).customerId === "cust_rc1", "「このお客様に紐付ける」でお客様が決まる");
   const before = db().inquiries.length;
   const ok1 = await act(koshiStaff, () => actions.registerReception(form({ id: docId, intent: "inquiry", channel: "mobile", customerName: "受付 一郎", phone: "090-8101-0001", summary: "洋室に琉球畳", detail: "洋室6畳に琉球畳。見積に来てほしい", desiredDate: "来週土曜の午前", category: "畳", media: "flyer", confirmedUncertain: "on", customerId: "cust_rc1", assignedUserId: koshiManager.id, handoff: "on" })));
-  ok((ok1.path?.startsWith("/inquiries/inq") || ok1.path?.startsWith("/inquiries/reception/")) && ok1.msg?.includes("登録しました"), "問い合わせとして登録 (確認待ちが残っていれば次の確認へ)");
-  ok(db().inquiries.length === before + 1, "問い合わせが 1 件増える");
+  ok(ok1.path?.startsWith("/inquiries/inq") && ok1.msg?.includes("登録しました"), "問い合わせとして登録");
+  ok(db().inquiries.length === before, "一覧に入れた問い合わせに登録する (2 件にならない)");
   const inq = db().inquiries.find((i) => i.sourceRef === `reception:${docId}`);
   eq([inq.channel, inq.customerId, inq.storeId, inq.category, inq.media, inq.assignedUserId, inq.status], ["mobile", "cust_rc1", "koshi", "tatami", "flyer", koshiManager.id, "new"], "入口・お客様・店舗・種別・媒体・担当・状態");
   eq(inq.sourceRef, `reception:${docId}`, "元の受付の印");
@@ -287,9 +289,9 @@ let docId = "";
   ok(noMedia.err?.includes("媒体"), "案件に追加するときも媒体は必須 (案件に媒体がなければ選ぶ)");
   const before = db().inquiries.length;
   const r = await act(koshiStaff, () => actions.registerReception(form({ id, intent: "case", caseKey: "order:o_rc1", summary: "引取を12/3に変更したい", media: "repeat", confirmedUncertain: "on", notifyOwner: "on" })));
-  ok(r.path === "/cases/o_rc1" || r.path?.startsWith("/inquiries/reception/"), "案件に追加 (確認待ちが残っていれば次の確認へ)");
+  ok(r.path === "/cases/o_rc1", "案件に追加 → 案件の画面へ");
   const inq = db().inquiries.find((i) => i.sourceRef === `reception:${id}`);
-  ok(db().inquiries.length === before + 1 && inq?.caseId === "o_rc1" && inq.customerId === "cust_rc1" && inq.storeId === "koshi" && inq.media === "repeat" && inq.category === "tatami", "案件に追加しても問い合わせを作る (caseId = 案件・お客様・店舗 = 案件の店舗・媒体・種別 = 案件の種別)");
+  ok(db().inquiries.length === before && inq?.caseId === "o_rc1" && inq.customerId === "cust_rc1" && inq.storeId === "koshi" && inq.media === "repeat" && inq.category === "tatami", "案件に追加しても問い合わせを作る (caseId = 案件・お客様・店舗 = 案件の店舗・媒体・種別 = 案件の種別)");
   ok(r.msg?.includes(inq?.number ?? "-") && r.msg.includes("O-2099-8101"), "知らせに問い合わせ番号と案件番号");
   const o = db().orders.find((x) => x.id === "o_rc1");
   ok(o.progressNotes.length === notes + 1 && o.progressNotes.at(-1).body.includes("引取を12/3に変更したい") && o.progressNotes.at(-1).body.includes(inq.number), "受注の経過メモにも残す (問い合わせ番号つき)");
@@ -305,7 +307,7 @@ let docId = "";
   const bad = await act(koshiStaff, () => actions.registerReception(form({ id: c2.path.split("/").pop(), intent: "case", caseRef: "O-2099-0000", summary: "確認", media: "repeat", confirmedUncertain: "on" })));
   ok(bad.err?.includes("見つかりません"), "見つからない案件番号は断る");
   const good = await act(koshiStaff, () => actions.registerReception(form({ id: c2.path.split("/").pop(), intent: "case", caseRef: "o-2099-8101", summary: "到着時間の確認", media: "repeat", confirmedUncertain: "on" })));
-  ok(good.path === "/cases/o_rc1" || good.path?.startsWith("/inquiries/reception/"), "案件番号の入力で追加できる");
+  ok(good.path === "/cases/o_rc1", "案件番号の入力で追加できる");
   // 同じ案件の 2 回目の問い合わせもそれぞれ残る
   eq(db().inquiries.filter((i) => i.caseId === "o_rc1").length, 2, "同じ案件の問い合わせは 1 件ずつ (一覧に 2 件)");
 }
@@ -316,7 +318,8 @@ let docId = "";
   const none = await act(koshiStaff, () => actions.registerReception(form({ id, intent: "record", confirmedUncertain: "on" })));
   ok(none.err?.includes("相手"), "記録だけのときは相手が必要");
   const r = await act(koshiStaff, () => actions.registerReception(form({ id, intent: "record", supplierId: "sup_rc1", summary: "畳表の入荷", confirmedUncertain: "on" })));
-  ok(r.path === "/suppliers/sup_rc1" || r.path?.startsWith("/inquiries/reception/"), "仕入先のやりとりとして記録 (確認待ちが残っていれば次の確認へ)");
+  ok(r.path === "/suppliers/sup_rc1", "仕入先のやりとりとして記録");
+  ok(db().inquiries.find((i) => i.sourceRef === `reception:${id}`)?.deleted, "仕入先の連絡は問い合わせ一覧から外す (削除済みとして残る)");
   ok(db().commLogs.some((l) => l.supplierId === "sup_rc1" && l.subject.includes("畳表の入荷")), "仕入先のやりとりに残す");
 
   const c2 = await act(koshiStaff, () => actions.createReception(form({ source: "text", text: "光回線の営業の電話でした" })));
@@ -326,11 +329,11 @@ let docId = "";
   const logs = db().commLogs.length;
   const dis = await act(koshiStaff, () => actions.registerReception(form({ id: id2, intent: "dismiss", dismissNote: "回線の営業電話" })));
   const d2 = db().documents.find((d) => d.id === id2);
-  ok((dis.path === "/inquiries/reception" || dis.path?.startsWith("/inquiries/reception/")) && d2.status === "discarded" && R.receptionMetaOf(d2).decision?.note === "回線の営業電話" && db().commLogs.length === logs, "記録しないで閉じる (やりとりは増えない・理由を残す)");
+  ok(dis.path === "/inquiries" && db().inquiries.find((i) => i.sourceRef === `reception:${id2}`)?.deleted && d2.status === "discarded" && R.receptionMetaOf(d2).decision?.note === "回線の営業電話" && db().commLogs.length === logs, "営業電話は一覧から外す (やりとりは増えない・理由を残す)");
 
   const nishiStaff = db().users.find((u) => u.active && u.storeId === "nishi" && u.role === "store_staff");
   const peek = await act(nishiStaff, () => actions.registerReception(form({ id: id2, intent: "save" })));
-  ok(peek.err, "ほかの店舗の受付は操作できない");
+  ok(peek.err, "一覧から外した受付はもう操作できない");
 }
 {
   // 書類取込の画面からは受付メモを取り込まない
@@ -354,8 +357,8 @@ aiOn();
   const f = R.receptionFieldsOf(doc);
   eq([f.customerName, f.category, f.summary, f.uncertainFields], ["写真 花子", "網戸", "網戸4枚の張替え", ["phone"]], "AI の読み取った項目");
   ok(doc.extracted._ai?.customerName === "写真 花子", "AI の読んだままの値を残す (読み取りの正確さの確認用)");
-  const att = db().attachments.find((a) => a.parentType === "document" && a.parentId === id);
-  ok(att, "元の写真を受付の添付ファイルに保存");
+  const att = db().attachments.find((a) => a.parentType === "inquiry" && a.parentId === doc.linkedId);
+  ok(att && !db().attachments.some((a) => a.parentType === "document" && a.parentId === id), "元の写真は、読み取った時点で問い合わせの資料・写真になる");
   const m = R.matchReception(db(), koshiStaff, f);
   eq([m.suggestion.action, m.suggestion.customerId], ["inquiry", undefined], "新しいお客様の問い合わせを提案");
   // 新しいお客様: 「新規顧客として登録」でその場で顧客を保存してから、問い合わせを登録する (お客様のご要望 2026-11-25)
@@ -366,7 +369,7 @@ aiOn();
   const inq = db().inquiries.find((i) => i.sourceRef === `reception:${id}`);
   ok(inq && inq.customerId === ncId && inq.contactName === "写真 花子" && inq.channel === "event", "新しいお客様の問い合わせとして登録 (お客様の履歴に残る)");
   const moved = db().attachments.find((a) => a.id === att.id);
-  ok(moved.parentType === "inquiry" && moved.parentId === inq.id, "元の写真は問い合わせの資料・写真に付け替える");
+  ok(moved.parentType === "inquiry" && moved.parentId === inq.id && moved.customerId === ncId, "登録のあとも同じ問い合わせの資料・写真 (お客様の写真にもなる)");
   ok(db().commLogs.some((c) => c.relatedId === inq.id && c.body.includes("メモの文字") && c.body.includes("網戸4枚")), "やりとりの記録にメモの文字を残す");
 }
 {
@@ -424,16 +427,17 @@ section("5. 通話の録音と電話のシステム");
   chatHandler = () => ({ callType: "new_inquiry", customerName: "電話 太郎", summary: "障子の張替え", category: "障子" });
   const before = db().documents.length;
   const r = await (await call({ callId: "c-1", from: "+819081770001", to: koshi.phone || "096-000-0000", direction: "inbound", startedAt: "2026-11-21T10:00:00+09:00", duration: 95, transcript: [{ speaker: "customer", text: "障子の張替えをお願いしたいんですが、6枚あります" }, { speaker: "agent", text: "かしこまりました" }] })).json();
-  ok(r.ok && r.receptionId === "doc_call_c-1" && db().documents.length === before + 1, "通話の内容を確認待ちの受付にする");
+  ok(r.ok && r.receptionId === "doc_call_c-1" && db().documents.length === before + 1, "通話の内容を受付に残す");
   const doc = db().documents.find((d) => d.id === "doc_call_c-1");
   const f = R.receptionFieldsOf(doc);
   const meta = R.receptionMetaOf(doc);
   eq([f.phone, meta.source, meta.call?.durationSec, doc.uploadedBy], ["090-8177-0001", "phone_api", 95, "system"], "発信元の番号 (+81) を電話番号に・通話の長さ・取り込みはシステム");
   ok(meta.text?.includes("お客様: 障子の張替え"), "会話の配列を文字起こしにする");
   if (koshi.phone) eq(doc.storeId, "koshi", "かかってきた番号 (店舗の電話) で店舗を決める");
-  eq(db().inquiries.filter((i) => i.sourceRef === "reception:doc_call_c-1").length, 0, "AI の判定だけでは問い合わせにしない (人が確かめてから)");
+  const callInq = db().inquiries.filter((i) => i.sourceRef === "reception:doc_call_c-1");
+  eq([callInq.length, callInq[0]?.status, callInq[0]?.contactName, callInq[0]?.contactPhone, callInq[0]?.customerId, r.inquiryId], [1, "new", "電話 太郎", "090-8177-0001", undefined, callInq[0]?.id], "電話のシステムの通話も問い合わせ一覧に「未対応」で入る (お客様は人が選ぶ)");
   const dup = await (await call({ callId: "c-1", from: "+819081770001", transcript: "障子の張替えをお願いしたいんですが、6枚あります" })).json();
-  ok(dup.duplicate && db().documents.length === before + 1, "同じ通話 ID は 1 件だけ");
+  ok(dup.duplicate && db().documents.length === before + 1 && db().inquiries.filter((i) => i.sourceRef === "reception:doc_call_c-1").length === 1, "同じ通話 ID は 1 件だけ (問い合わせも)");
 }
 aiOff();
 

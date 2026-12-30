@@ -162,7 +162,7 @@ const newReception = async (user, text, extra = {}) => {
   const r = await act(koshiStaff, () => RA.registerReception(form({ id, intent: "inquiry", caseId: "inq_cc_a", summary: "引取の時間を午後に変更", storeId: "koshi", storeAuto: "1", confirmedUncertain: "on" })));
   const inq = db().inquiries.find((i) => i.sourceRef === `reception:${id}`);
   ok(!r.err && (r.path === "/cases/inq_cc_a" || r.path?.startsWith("/inquiries/reception/")), `案件に追加 (${r.msg ?? r.err})`);
-  ok(db().inquiries.length === before + 1 && inq?.caseId === "inq_cc_a" && inq.customerId === "cust_cc1", "問い合わせを 1 件作る (caseId = 案件)");
+  ok(db().inquiries.length === before && inq?.caseId === "inq_cc_a" && inq.customerId === "cust_cc1", "読み取ったときに一覧に入れた問い合わせに登録する (2 件にならない・caseId = 案件)");
   eq([inq.media, inq.storeId, inq.assignedUserId, inq.status], ["flyer", "koshi", estimator.id, "new"], "媒体 = 案件の媒体・担当店舗 = 案件の店舗・担当者 = 案件の担当・状態は新規");
   ok(db().orders.find((o) => o.id === "o_cc_a").progressNotes.length === notes + 1, "受注の経過メモにも残す");
   const map = CG.buildCaseMap(db());
@@ -189,7 +189,7 @@ const newReception = async (user, text, extra = {}) => {
     d.orders.push({ id: "o_cc_x", number: "O-CC-X", customerId: "cust_cc2", storeId: "koshi", title: "別人の受注", status: "confirmed", category: "tatami", total: 1000, workerIds: [], progressNotes: [], contractDate: today, createdBy: koshiStaff.id, createdAt: nowIso, updatedAt: nowIso });
   });
   let r = await act(koshiStaff, () => RA.registerReception(form({ id, intent: "inquiry", caseId: "o_cc_x", summary: "クロスの件", media: "repeat", confirmedUncertain: "on" })));
-  ok(/紐付けたお客様の案件ではありません/.test(r.err ?? "") && !db().inquiries.some((i) => i.sourceRef === `reception:${id}`), "紐付けたお客様の案件でなければ断る (問い合わせも作らない)");
+  ok(/紐付けたお客様の案件ではありません/.test(r.err ?? "") && !db().inquiries.some((i) => i.sourceRef === `reception:${id}` && i.caseId), "紐付けたお客様の案件でなければ断る (問い合わせは登録の途中のまま一覧に残る)");
   eq(R.receptionMetaOf(db().documents.find((d) => d.id === id)).reg.caseId, "o_cc_x", "断っても選んだ値は残す (入力し直さない)");
   r = await act(koshiStaff, () => RA.registerReception(form({ id, intent: "inquiry", caseId: "o_cc_d", summary: "クロスの件", media: "repeat", confirmedUncertain: "on" })));
   const added = db().inquiries.find((i) => i.sourceRef === `reception:${id}`);

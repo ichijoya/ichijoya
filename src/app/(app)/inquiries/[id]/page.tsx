@@ -53,6 +53,8 @@ import { inquiryMediaMap } from "@/lib/ops-reports/promo-analysis";
 import { MEDIA_SOURCE_LABEL, mediaLabel } from "@/lib/media";
 import { CasePersonCard } from "@/components/features/CasePersonCard";
 import { defaultEventAssignees } from "@/lib/schedule-default";
+import { receptionHref } from "@/lib/reception";
+import { unfinishedReception } from "@/lib/reception-inquiry";
 
 export default async function InquiryDetailPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<{ msg?: string; err?: string; cq?: string; tab?: string }> }) {
   const { id } = await params;
@@ -64,6 +66,12 @@ export default async function InquiryDetailPage({ params, searchParams }: { para
   // 問い合わせは全社員が全店舗で確認・対応できる (内部受注のため。お客様のご要望 2026-12-22「■1」。src/lib/case-access.ts)
   const info = inquiryAccessInfo(db, user, inq);
   if (info.access === "none") redirect(deniedHref(info, "/inquiries", "問い合わせ"));
+  // 登録の途中 (お客様・媒体などがまだ入っていない) の問い合わせは、登録の画面を続きから開く (お客様のご要望 2026-12-30。src/lib/reception-inquiry.ts)
+  const unfinished = unfinishedReception(db, inq);
+  if (unfinished && canEditCaseStore(user, inq.storeId)) {
+    const q = new URLSearchParams(Object.entries({ msg, err }).filter((x): x is [string, string] => Boolean(x[1]))).toString();
+    redirect(`${receptionHref(unfinished.id)}${q ? `?${q}` : ""}`);
+  }
   // 削除した問い合わせ (お客様のご要望 2026-11-25。src/lib/inquiry-delete.ts) は閲覧だけ (管理者は元に戻せる)
   const deleted = isDeletedInquiry(inq);
   const viewOnly = info.access === "view" || deleted;

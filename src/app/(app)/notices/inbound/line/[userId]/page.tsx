@@ -5,7 +5,8 @@ import { requireUser } from "@/lib/auth/session";
 import { getDb } from "@/lib/db/store";
 import { canSeeAllStores, canSeeInboundMessage } from "@/lib/auth/permissions";
 import { inboundForUser } from "@/lib/inbound/feed";
-import { isPendingReception, receptionHref } from "@/lib/reception";
+import { isPendingReception } from "@/lib/reception";
+import { inquiryOfReception } from "@/lib/reception-inquiry";
 import { lineConversationHref, lineReceptionDocId, lineUserKey } from "@/lib/line-reception";
 import { Badge, Card, CardHeader, Flash, LinkButton, Note, PageHeader } from "@/components/ui";
 import { fmtDateTime } from "@/lib/format";
@@ -15,7 +16,7 @@ export const dynamic = "force-dynamic";
 
 /**
  * 同じお客様との LINE のやり取りを一つの会話として確認する (お客様のご要望 2026-12-23「■5」)。
- * メッセージごとに紐づけなくても、この画面で全体を見て、確認待ちなら問合せ登録へ進む
+ * 届いた LINE は問い合わせ一覧に入っているので (お客様のご要望 2026-12-30)、この画面で全体を見て、問い合わせを開いて登録・対応する
  */
 export default async function LineTalkPage({ params, searchParams }: { params: Promise<{ userId: string }>; searchParams: Promise<{ msg?: string; err?: string }> }) {
   const { userId: raw } = await params;
@@ -28,7 +29,7 @@ export default async function LineTalkPage({ params, searchParams }: { params: P
   const customer = db.customers.find((c) => c.lineId && lineUserKey(c.lineId) === userId);
   const reception = db.documents.find((d) => d.id === lineReceptionDocId(userId) && d.kind === "reception");
   const pending = reception && isPendingReception(reception) ? reception : undefined;
-  const inquiry = db.inquiries.find((i) => i.sourceRef?.startsWith(`line:${userId}`) && (i.status === "new" || i.status === "in_progress")) ?? db.inquiries.find((i) => reception?.linkedId && i.id === reception.linkedId);
+  const inquiry = (pending ? inquiryOfReception(db, pending) : undefined) ?? db.inquiries.find((i) => i.sourceRef?.startsWith(`line:${userId}`) && (i.status === "new" || i.status === "in_progress")) ?? db.inquiries.find((i) => reception?.linkedId && i.id === reception.linkedId);
   const items = inboundForUser(db, user, { includeBulk: true })
     .filter((i) => i.channel === "line" && (i.lineUserId === userId || i.href === href || i.href?.startsWith(`${href}?`) || (inquiry && (i.href === `/inquiries/${inquiry.id}` || i.ref === `問い合わせ ${inquiry.number}`))))
     .sort((a, b) => a.at.localeCompare(b.at));
@@ -44,16 +45,6 @@ export default async function LineTalkPage({ params, searchParams }: { params: P
     <div className="max-w-3xl">
       <Flash msg={sp.msg} err={sp.err} />
       <PageHeader title={title} description="同じお客様から届いた LINE を、トークのようにまとめて表示します。メッセージごとに紐づけする必要はありません。" back={{ href: "/notices/inbound?channel=line", label: "届いたメッセージ" }} />
-      {pending && (
-        <div className="mb-4">
-          <Note tone="warn">
-            このお客様からの LINE は、まだ問い合わせとして登録されていません。担当店舗を選んで登録してください。
-            <Link href={receptionHref(pending.id)} className="ml-1 font-medium underline">
-              問合せ登録の確認画面へ
-            </Link>
-          </Note>
-        </div>
-      )}
       {inquiry && (
         <div className="mb-4">
           <Note tone="accent">
@@ -61,7 +52,7 @@ export default async function LineTalkPage({ params, searchParams }: { params: P
             <Link href={`/inquiries/${inquiry.id}`} className="ml-1 font-medium underline">
               問い合わせを開く
             </Link>
-            {inquiry.storeId === "hq" && " 担当店舗は問い合わせの画面で選べます。"}
+            {inquiry.storeId === "hq" && " 担当店舗は問い合わせを開くと選べます。"}
           </Note>
         </div>
       )}

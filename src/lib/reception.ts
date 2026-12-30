@@ -14,13 +14,15 @@ import { brandInTexts, brandsOf, companyMatcher } from "@/lib/company-name";
  * 受付 (すべての問い合わせの共通の入口)
  * ------------------------------------------------------------
  * 来店・イベント・現場の紹介の手書きメモの写真、担当者の携帯にかかった電話を話して入力・文章で入力、
- * 会社の電話の録音 (または電話のシステムから届く文字起こし) を、同じ形の「受付」にして確認待ちに入れる。
+ * 会社の電話の録音 (または電話のシステムから届く文字起こし)・メール・LINE を、同じ形の「受付」にして、その場で問い合わせ一覧に入れる
+ * (お客様のご要望 2026-12-30: 「確認が必要な受付」の区分をやめ、どの経路もすべて問い合わせ一覧に。src/lib/reception-inquiry.ts)。
  * 1. AI が項目 (お名前・住所・電話・内容など) を読み取り、内容の種類を判定する (src/lib/ai/reception.ts)
  *    新しい問い合わせ / 進行中の案件の連絡 / 仕入先・協力業者 / 営業・勧誘 / 社内の連絡 / その他
  * 2. このファイルの matchReception が、電話番号・お名前で登録済みのお客様と仕入先を探し、そのお客様の進行中の案件を並べ、
  *    登録先の候補 (問い合わせとして登録 / 既存の案件に問い合わせを追加 / 記録だけ / 記録しない) を出す。
  *    お客様を決めたあとは、そのお客様の案件 (src/lib/case-choice.ts) から「新規案件 / この案件に問い合わせを追加」を選ぶ。どちらも問い合わせを作る (案件に追加 = Inquiry.caseId)
- * 3. 担当者が画面 (/inquiries/reception/[id]) で確かめて直し、登録する (src/lib/actions/reception.ts)。AI の判定だけでは何も登録しない
+ * 3. 担当者が登録の画面 (/inquiries/reception/[id]) で確かめて「登録する」を押すと、その問い合わせにお客様・媒体・担当店舗などが入る (src/lib/actions/reception.ts)。
+ *    足りない項目はその場の知らせで全部出す。AI の判定だけではお客様に紐付けない
  * 受付は取込書類 (documents。kind = reception) に持つ (元の写真は書類の添付ファイル → 登録先に付け替える)。録音の本体は保存せず、文字起こしだけを残す
  */
 
@@ -363,6 +365,11 @@ export interface ReceptionMatch {
   suppliers: Supplier[];
   cases: CaseCandidate[];
   suggestion: { action: ReceptionAction; customerId?: string; caseKey?: string; supplierId?: string; reason: string };
+  /**
+   * 登録の画面で初めから選んでおくお客様 (番地までの住所か電話番号が 1 人だけに一致・案件番号が一致)。
+   * 電話は合うが住所が違うとき・予定表から移行した仮のお客様・候補が複数のときは選ばない (人が選ぶ)
+   */
+  sureCustomerId?: string;
   warnings: string[];
 }
 
@@ -521,6 +528,13 @@ export function matchReception(db: MatchDb, user: User, f: ReceptionFields, toda
     addressHits.length === 0 && phoneHits.length === 1 ? phoneHits[0] :
     undefined;
   const pickedCustomer = picked?.customer;
+  const hintedCustomer = hinted?.customerId ? db.customers.find((c) => c.id === hinted.customerId) : undefined;
+  const sureCustomerId =
+    hintedCustomer && visible(hintedCustomer) && !isPlaceholderCustomer(hintedCustomer)
+      ? hintedCustomer.id
+      : picked && !picked.placeholder && !scored.some((c) => c.customer.id === picked.customer.id && c.phoneOtherAddress)
+        ? picked.customer.id
+        : undefined;
 
   const type = f.callType || "new_inquiry";
   const openCases = cases.filter((c) => c.open);
@@ -553,7 +567,7 @@ export function matchReception(db: MatchDb, user: User, f: ReceptionFields, toda
     };
     // 同じお客様の対応中の問い合わせがあれば知らせる (同じ件の再度の連絡のことがある)
     const sameOpen = openCases.find((c) => c.type === "inquiry" && today.getTime() - Date.parse(c.date) < 30 * DAY);
-    if (sameOpen) warnings.push(`このお客様には対応中の問い合わせ ${sameOpen.number} (${sameOpen.title}) があります。同じ件の連絡なら、お客様を紐付けたあとの「案件」で「この案件に問い合わせを追加」を選んでください。`);
+    if (sameOpen) warnings.push(`このお客様には対応中の問い合わせ ${sameOpen.number} (${sameOpen.title}) があります。同じ件の連絡なら、「案件」で「この案件に問い合わせを追加」を選んでください。`);
   }
   if (addressHits.length > 1) warnings.push(`住所が近いお客様が ${addressHits.length} 人います。どの住所のお客様か確かめてください。`);
   const phoneMatchCount = byPhone.filter(visible).length;
@@ -567,19 +581,19 @@ export function matchReception(db: MatchDb, user: User, f: ReceptionFields, toda
   if (phMatches.length && !pickedCustomer) {
     const m = phMatches[0];
     const place = m.customer.area || m.customer.address;
-    warnings.push(`予定表 (スプレッドシート) から移行した予定のお客様「${m.customer.name}」様${place ? ` (${place.slice(0, 20)})` : ""}が仮に登録されています${phMatches.length > 1 ? ` (ほか ${phMatches.length - 1} 件)` : ""}。同じお客様なら、新規顧客として登録せずに「予定表から移行した予定のお客様」から紐付けてください (予定と案件がそのままつながります)。`);
+    warnings.push(`予定表 (スプレッドシート) から移行した予定のお客様「${m.customer.name}」様${place ? ` (${place.slice(0, 20)})` : ""}が仮に登録されています${phMatches.length > 1 ? ` (ほか ${phMatches.length - 1} 件)` : ""}。同じお客様なら、新しいお客様として登録せずに「予定表から移行 (仮の登録)」のお客様を選んでください (予定と案件がそのままつながります)。`);
   }
   if (pickedCustomer?.tradeStopped) warnings.push(`「${pickedCustomer.name}」様は取引停止のお客様です。対応の前に店長に確かめてください。`);
   if (otherStores.length) {
     const names = otherStores.map((o) => db.stores.find((s) => s.id === o.storeId)?.name ?? o.storeId).join("・");
     warnings.push(`電話番号が${names}のお客様と一致します (閲覧の範囲の外のため候補に出していません)。${names}に知らせてください。`);
   }
-  return { customers, otherStores, suppliers, cases, suggestion, warnings };
+  return { customers, otherStores, suppliers, cases, suggestion, ...(sureCustomerId ? { sureCustomerId } : {}), warnings };
 }
 
 const normalize = (s: string) => s.normalize("NFKC").replace(/[\s　]|株式会社|\(株\)|有限会社|\(有\)/g, "").toLowerCase();
 
-/** 確認待ちの受付 (読み取りが終わって、まだ登録・破棄していない) */
+/** 登録の途中の受付 (読み取った内容。問い合わせ一覧にはもう入っている = src/lib/reception-inquiry.ts。まだ「登録する」を押していない) */
 export const isPendingReception = (d: Pick<CapturedDocument, "kind" | "status">) => d.kind === "reception" && (d.status === "extracted" || d.status === "failed" || d.status === "uploaded");
 
 /** 受付の画面 */
@@ -620,6 +634,8 @@ export interface ReceptionReg {
   caseId?: string;
   /** 先方の担当者 (法人・施設のお客様の担当者の ID。お客様のご要望 2026-12-03) */
   personId?: string;
+  /** 登録の画面で選んだお客様 ("new" = 新しいお客様 / 顧客の ID)。直して開き直しても選び直さない */
+  pick?: string;
 }
 
 /** _reg の値を読む (知らない値は捨てる) */
@@ -635,6 +651,7 @@ export function receptionRegOf(raw: unknown): ReceptionReg {
     ...(typeof r.handoff === "boolean" ? { handoff: r.handoff } : {}),
     ...(s(r.caseId) ? { caseId: s(r.caseId) } : {}),
     ...(s(r.personId) ? { personId: s(r.personId) } : {}),
+    ...(s(r.pick) ? { pick: s(r.pick) } : {}),
   };
 }
 
@@ -656,24 +673,4 @@ export function receptionMetaOf(doc: Pick<CapturedDocument, "extracted">): Recep
 export function receptionTitle(f: ReceptionFields): string {
   const who = f.customerName ? `${f.customerName} 様` : f.companyName || (f.phone ? f.phone : "相手不明");
   return `${who}${f.summary ? ` — ${f.summary}` : ""}`.slice(0, 100);
-}
-
-/** 利用者が見られる確認待ちの受付の件数 (ヘッダーの問い合わせのバッジ・一覧の案内) */
-export function pendingReceptionCount(db: Pick<Database, "documents">, user: User): number {
-  return pendingReceptionIds(db, user).length;
-}
-
-/** 利用者が見られる確認待ちの受付の ID (ヘッダーの数字の「確認済み」。src/lib/notify-seen.ts) */
-export function pendingReceptionIds(db: Pick<Database, "documents">, user: User): string[] {
-  return pendingReceptionDocs(db, user).map((d) => d.id);
-}
-
-/** 確認待ちの受付 (古い順。問合せ登録を開いたときは先頭の確認画面へ進む) */
-export function pendingReceptionDocs(db: Pick<Database, "documents">, user: User): CapturedDocument[] {
-  return db.documents.filter((d) => isPendingReception(d) && canAccessStore(user, d.storeId)).sort((a, b) => a.uploadedAt.localeCompare(b.uploadedAt));
-}
-
-/** 次に確かめる受付 (いま開いているものは除く) */
-export function nextPendingReception(db: Pick<Database, "documents">, user: User, exceptId?: string): CapturedDocument | undefined {
-  return pendingReceptionDocs(db, user).find((d) => d.id !== exceptId);
 }

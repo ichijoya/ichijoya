@@ -121,10 +121,9 @@ export function CustomerLinkSearch({ action, inquiryId, returnTo, initialQuery =
 }
 
 /**
- * 問合せ登録 (受付) の確認の画面: 候補にないお客様を検索して、その場で紐付けて登録する (お客様のご要望 2026-11-24「候補に表示されない場合でも検索して紐付け」)。
- * 受付の確認のフォームの中に置く (結果のボタンは quick = inquiry:<顧客> を送る = 候補の「このお客様に紐付けて登録」と同じ)
+ * 問合せ登録の画面: 候補にいない以前のお客様を検索して選ぶ (選ぶだけ。登録は画面の「登録する」でまとめて行う)
  */
-export function ReceptionCustomerSearch({ initialQuery = "" }: { initialQuery?: string }) {
+export function ReceptionCustomerSearch({ initialQuery = "", onPick, pickedId }: { initialQuery?: string; onPick: (c: CustomerHit) => void; pickedId?: string }) {
   const s = useSearch<CustomerHit>("/api/customers/search", [], initialQuery);
   return (
     <div className="space-y-2" data-testid="reception-customer-search">
@@ -146,8 +145,8 @@ export function ReceptionCustomerSearch({ initialQuery = "" }: { initialQuery?: 
                 <div className="mt-0.5 text-sm text-ink">{c.address || "住所未登録"}</div>
                 <div className="text-ink-3">{c.phone || "電話未登録"}</div>
               </div>
-              <Button type="submit" name="quick" value={`link:${c.id}`} formNoValidate size="sm" className="w-full shrink-0 @xl:w-auto">
-                このお客様に紐付ける
+              <Button type="button" onClick={() => onPick(c)} size="sm" variant={pickedId === c.id ? "secondary" : "primary"} className="w-full shrink-0 @xl:w-auto">
+                {pickedId === c.id ? "✓ 選びました" : "このお客様を選ぶ"}
               </Button>
             </li>
           ))}

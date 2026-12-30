@@ -137,7 +137,7 @@ export default async function MailCheckPage() {
         <CardHeader title="振り分けのしかた" />
         <ul className="list-disc space-y-1 pl-5 text-sm text-ink-2">
           <li><span className="font-medium text-ink">今後も表示する</span>: 差出人を登録します。届いていたメールも「届いたメッセージ」に入り、次からは自動で表示してベルでお知らせします。</li>
-          <li><span className="font-medium text-ink">問い合わせとして登録</span>: 内容を読み取って問合せ登録の画面を開きます。お客様とご用件を確かめて登録してください。</li>
+          <li><span className="font-medium text-ink">問い合わせとして登録</span>: 内容を読み取って問い合わせ一覧に入れ、登録の画面を開きます。確かめて「登録する」を押してください。</li>
           <li><span className="font-medium text-ink">確認済み</span>: 一覧から外します。同じ差出人から次のメールが届くと、また並びます。</li>
           <li><span className="font-medium text-ink">今後表示しない</span>: 同じ差出人のメールを、この画面に並べません。メールソフトにはこれまでどおり届きます。</li>
           <li>Outlook などで作ったフォルダに分けたメールも確認します。フォルダの設定はそのままお使いいただけます (送信済み・下書き・ごみ箱は確認しません)。</li>

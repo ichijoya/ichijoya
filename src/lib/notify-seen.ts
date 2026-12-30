@@ -13,7 +13,6 @@
 /** キーの種類 → その記録を確認したことになる画面。`?k=v` は検索の値が v、`?k=` は k がない (既定のタブ) のとき */
 const VIEW_PATHS: Record<string, (id: string) => string[]> = {
   inq: (id) => [`/inquiries/${id}`],
-  rcp: (id) => [`/inquiries/reception/${id}`],
   inv: (id) => [`/invoices/${id}`],
   fax: (id) => [`/fax/${id}`],
   ev: (id) => [`/schedule/${id}`, `/schedule/${id}/edit`],

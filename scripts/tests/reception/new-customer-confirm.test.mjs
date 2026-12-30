@@ -137,7 +137,7 @@ section("3. 画面の候補に出ないが確認が要るお客様 (メールア
   const id = await newReception(staff, "別の人様 みなみ1-1 090-0000-7777 網戸2枚");
   const before = db().customers.length;
   let r = await act(staff, () => RA.registerReception(form({ id, quick: "new", ...memo3, confirmedUncertain: "on" })));
-  ok(r.err?.includes("別のお客様です") && db().customers.length === before, `チェックなしでは登録しない (${r.err})`);
+  ok(r.err?.includes("同じお客様の可能性") && r.err.includes("別のお客様として登録する") && db().customers.length === before, `チェックなしでは登録しない (${r.err})`);
   r = await act(staff, () => RA.registerReception(form({ id, quick: "new", ...memo3, confirmDuplicate: "on", confirmedUncertain: "on" })));
   ok(!r.err && db().customers.length === before + 1, `「別のお客様です」にチェックすれば登録できる (${r.msg ?? r.err})`);
 }

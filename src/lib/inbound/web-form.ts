@@ -4,20 +4,20 @@ import { readReception } from "@/lib/ai/reception";
 import { withAiContext } from "@/lib/ai/usage";
 import { aiIntakeSettings } from "@/lib/ai-intake";
 import { toDateKey } from "@/lib/format";
-import { normalizeReception, receptionHref } from "@/lib/reception";
+import { normalizeReception } from "@/lib/reception";
 import { newReceptionDoc, pushReceptionDoc } from "@/lib/reception-docs";
 import { addInbound } from "@/lib/inbound/feed";
 import { SYSTEM_USER } from "@/lib/notify/inbound";
 
 /**
- * ホームページのお問い合わせのフォームのメール → 問合せ登録の確認待ち (お客様のご質問 2026-12-10「■15 メールの取り込み」)
+ * ホームページのお問い合わせのフォームのメール → 問い合わせ一覧 (お客様のご質問 2026-12-10「■15 メールの取り込み」・ご要望 2026-12-30)
  * ------------------------------------------------------------
  * 一畳屋様のホームページのお問い合わせは、フォームから info@ にメール (差出人 form@ichijoya.co.jp・件名「【一畳屋】ホームページからお問い合わせ」)
  * で届く。これまではメールソフトで読んで手で入力していた。src/lib/inbound/mail.ts がフォームのメール (senders.ts の isWebFormMail) を見分けて
- * ここに渡し、電話のシステムの受付 (/api/integrations/phone-call) と同じく、AI が内容を読み取って確認待ちの受付 (documents の kind = reception、
- * 入り方 = mail・入口 = web) にする。問い合わせ・お客様の登録は、担当者が問合せ登録の画面で確かめてから (AI の判定だけでは登録しない)。
- * フォームから届く営業・広告 (AI の内容の種類 = sales) も受付にはするが、ベルでは知らせない (届いたメッセージの一覧に「営業の可能性」)。
- * 受付の店舗は AI 受付の既定の店舗 (設定 → 外部連携・AI。既定は本部 = 本部・管理者の問合せ登録に出る)。同じメールは 1 件だけ (ID = doc_<メールの ID>)
+ * ここに渡し、電話のシステムの受付 (/api/integrations/phone-call) と同じく、AI が内容を読み取った受付 (documents の kind = reception、
+ * 入り方 = mail・入口 = web) と、その問い合わせ (未対応。src/lib/reception-inquiry.ts) を作る。お客様の紐付け・媒体などは、担当者が開いて「登録する」を押したときに入る。
+ * フォームから届く営業・広告 (AI の内容の種類 = sales) も一覧に入れるが、ベルでは知らせない (届いたメッセージの一覧に「営業の可能性」)。
+ * 問い合わせの店舗は住所の担当エリアの店舗、分からなければ AI 受付の既定の店舗 (設定 → 外部連携・AI。既定は本部)。同じメールは 1 件だけ (ID = doc_<メールの ID>)
  */
 
 export interface WebFormMailJob {
@@ -63,7 +63,7 @@ export async function intakeWebFormMail(job: WebFormMailJob): Promise<"created" 
     if (d.documents.some(same)) return false;
     const doc = newReceptionDoc({ id, uploadedBy: SYSTEM_USER, storeId, source: "mail", channel: byMail ? "email" : "web", fileName: `${byMail ? "メールのお問い合わせ" : "ホームページのお問い合わせ"} ${stamp}`, text, read });
     if (job.mailKey) doc.extracted = { ...(doc.extracted ?? {}), _mailKey: job.mailKey };
-    pushReceptionDoc(d, doc, SYSTEM_USER);
+    const inq = pushReceptionDoc(d, doc, SYSTEM_USER);
     const f = read.fields;
     const sales = f.callType === "sales";
     addInbound(d, {
@@ -74,9 +74,9 @@ export async function intakeWebFormMail(job: WebFormMailJob): Promise<"created" 
       fromDetail: byMail ? job.fromAddress : "ホームページのフォーム",
       subject: f.summary || job.subject,
       text: f.detail || f.summary || job.text,
-      storeId,
-      href: receptionHref(id),
-      ref: byMail ? "メール → 問合せ登録の確認待ち" : sales ? "ホームページのフォーム (営業の可能性)" : "ホームページのお問い合わせ → 問合せ登録の確認待ち",
+      storeId: inq.storeId,
+      href: `/inquiries/${inq.id}`,
+      ref: sales && !byMail ? `ホームページのフォーム (営業の可能性) → 問い合わせ ${inq.number}` : `${byMail ? "メール" : "ホームページのお問い合わせ"} → 問い合わせ ${inq.number}`,
       ...(sales && !byMail ? { bulk: true } : { party: "customer" as const }),
       ...(job.junk ? { junk: true } : {}),
     });

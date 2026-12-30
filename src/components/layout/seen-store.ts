@@ -8,6 +8,10 @@
  */
 
 const MAX = 3000;
+/** 保存の名前 (利用者ごと) */
+export const seenStorageKey = (userId: string) => `ichijoya:seen:${userId}`;
+/** トーストで知らせたキーの保存の名前 (利用者ごと) */
+export const announceStorageKey = (userId: string) => `ichijoya:announced:${userId}`;
 const listeners = new Map<string, Set<() => void>>();
 const cache = new Map<string, { list: string[]; set: ReadonlySet<string> }>();
 const memory = new Map<string, string>();

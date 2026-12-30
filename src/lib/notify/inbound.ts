@@ -7,7 +7,7 @@ import { detectType } from "@/lib/attachments";
 import { customerHasPhone } from "@/lib/customer-contacts";
 import { LINE_GROUP_ID_RE, LINE_GROUP_PURPOSE_LABEL, ensureLineGroup, findLineGroup, lineGroupName, touchLineGroups, trimPending, type LineGroup, type PendingLineMessage } from "@/lib/line-groups";
 import { addInbound, inboundItems } from "@/lib/inbound/feed";
-import { lineConversationHref, recordUnregisteredLine } from "@/lib/line-reception";
+import { appendLineToOpenReception, lineConversationHref, recordUnregisteredLine } from "@/lib/line-reception";
 import { isQuoteLineFile } from "@/lib/costing/inbox";
 import { matchLinkCode, talkOrderers, redeemLinkCode, type TalkOrderers } from "@/lib/supplier-talk";
 import type { PushPayload } from "@/lib/notify/push";
@@ -264,6 +264,8 @@ export function recordLineEvents(db: Database, events: LineEvent[]): LineInbound
     if (open) {
       open.detail = `${open.detail}\n\n[${at.slice(0, 16).replace("T", " ")}] ${text}`.slice(0, 8000);
       open.updatedAt = nowIso();
+      // 登録の途中の問い合わせなら、登録の画面の内容にも足す
+      appendLineToOpenReception(db, open.id, { at, text, plain: lineText(ev.message, false).replace(` ${LINE_MEDIA_APP}`, "") });
       addAudit(db, { userId: SYSTEM_USER, action: "update", entity: "inquiry", entityId: open.id, entityLabel: open.number, summary: "LINE の続きのメッセージを追記", storeId: open.storeId });
       if (fileName) res.media.push({ messageId: msgId, fileName, parentType: "inquiry", parentId: open.id, caption: "LINE で受信" });
       addInbound(db, { id: `line_${msgId}`, channel: "line", at, from: open.contactName || "LINE のお客様", fromDetail: "LINE (1 対 1)", text: lineText(ev.message, false).replace(` ${LINE_MEDIA_APP}`, ""), storeId: open.storeId, href: lineConversationHref(userId), ref: `問い合わせ ${open.number}`, party: "customer", lineUserId: userId });

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import type { StoreId } from "@/lib/db/types";
 import type { CaseOption } from "@/lib/case-choice";
 import { CATEGORY_LABEL, CHANNEL_LABEL } from "@/lib/constants";
@@ -15,6 +15,7 @@ import { Button, Field, FormActions, Input, LinkButton, Select, Textarea } from 
 import { StaffOptions } from "@/components/features/StaffOptions";
 import type { StaffChoiceGroup } from "@/lib/staff-choices";
 import { PersonPicker } from "@/components/features/PersonPicker";
+import { CheckDialog, focusCheckField, type CheckItem } from "@/components/ui/CheckDialog";
 
 export interface InquiryFormCustomer {
   id: string;
@@ -34,6 +35,7 @@ type Cases = { open: CaseOption[]; past: CaseOption[]; pastTotal: number };
  * - 既存のお客様を選んだら、お客様名・電話・住所の欄は出さない (お客様の情報を使う)。担当店舗はお客様の住所 (施工現場の住所があればそちら) の担当エリアから自動
  * - 既存のお客様の進行中の案件・完了した案件を出し、「新規案件として登録」か「この案件に問い合わせを追加」を選ぶ (■5。CaseChoice)。
  *   案件に追加するときは、担当店舗・媒体・担当者の初期値を案件の店舗・媒体・担当にする (手で選んだ値はそのまま)
+ * - 足りない項目は、押したその場で全部まとめて知らせる (お客様のご要望 2026-12-30。CheckDialog。入力した内容は消えない)
  * 送る項目は actions/inquiries.ts の createInquiry (caseId = "new" / 案件の ID)
  */
 export function InquiryForm({
@@ -97,8 +99,24 @@ export function InquiryForm({
   const assignee = assigneePicked ?? owner ?? defaultAssigneeId;
   const mediaValue = media ?? option?.media ?? "";
 
+  const formRef = useRef<HTMLFormElement>(null);
+  const [missing, setMissing] = useState<CheckItem[] | null>(null);
+  const onSubmit = (e: FormEvent<HTMLFormElement>) => {
+    const fd = new FormData(e.currentTarget);
+    const has = (k: string) => String(fd.get(k) ?? "").trim() !== "";
+    const items: CheckItem[] = [];
+    if (!customer && !["contactName", "contactPhone", "address"].some(has)) items.push({ key: "contactName", text: "お名前・電話番号・住所のどれか 1 つを入力してください (登録済みのお客様なら「既存顧客を選択」で選びます)" });
+    if (!has("media")) items.push({ key: "media", text: "媒体 (当社を知ったきっかけ) を選んでください" });
+    if (!has("storeId")) items.push({ key: "storeId", text: "担当店舗を選んでください" });
+    if (!has("summary")) items.push({ key: "summary", text: "問い合わせ内容 (要約) を入力してください" });
+    if (has("receivedAt") && Date.parse(`${String(fd.get("receivedAt")).slice(0, 16)}:00+09:00`) > Date.now() + 5 * 60 * 1000) items.push({ key: "receivedAt", text: "受付日時に未来の日時は入力できません" });
+    if (!items.length) return;
+    e.preventDefault();
+    setMissing(items);
+  };
+
   return (
-    <form action={action} className="space-y-5">
+    <form ref={formRef} action={action} onSubmit={onSubmit} noValidate className="space-y-5">
       <div className="grid grid-cols-1 gap-4 @xl:grid-cols-2">
         <Field label="既存顧客を選択" hint={searchable ? "上の検索 (住所・町名が確実) で候補を表示。未登録のお客様は「(新規のお客様)」のまま右の欄に入力" : "未登録のお客様は「(新規のお客様)」のまま右の欄に入力。候補の住所を確かめて選んでください"}>
           <Select name="customerId" value={customerId} onChange={(e) => pickCustomer(e.target.value)} data-testid="inquiry-customer">
@@ -231,6 +249,17 @@ export function InquiryForm({
         </LinkButton>
         <Button type="submit">{option ? `案件 ${option.number} に問い合わせを追加する` : "登録する"}</Button>
       </FormActions>
+      {missing && (
+        <CheckDialog
+          title={missing.length > 1 ? `あと ${missing.length} つ入れると登録できます` : "あと 1 つ入れると登録できます"}
+          items={missing}
+          fixLabel="入力する"
+          onFix={(key) => {
+            setMissing(null);
+            setTimeout(() => focusCheckField(formRef.current, key), 30);
+          }}
+        />
+      )}
     </form>
   );
 }

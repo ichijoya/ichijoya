@@ -10,12 +10,13 @@ import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { BACKEND, addAudit, diffChanges, getDb, mutate, newId, nextCustomerCode, nextNumber, nowIso } from "@/lib/db/store";
 import { missingTables, recheckMissingTables } from "@/lib/db/supabase";
-import type { Attachment, CapturedDocument, Channel, CommLog, Customer, Database, Inquiry, InquiryIntake, MediaKey, ScheduleEvent, ScheduleKind, StoreId, User } from "@/lib/db/types";
-import { attachmentsOf, detectType, discardStored, relinkDocumentAttachments, storeFile } from "@/lib/attachments";
+import type { Attachment, CapturedDocument, Channel, CommLog, Customer, Database, Inquiry, MediaKey, ScheduleEvent, ScheduleKind, StoreId, User } from "@/lib/db/types";
+import { attachmentsOf, detectType, discardStored, storeFile } from "@/lib/attachments";
 import { readObject } from "@/lib/storage";
 import { CHANNEL_LABEL, SCHEDULE_KIND } from "@/lib/constants";
 import { findConflicts, isDateKey, periodLabel } from "@/lib/calendar";
 import { mapTablesReady, propagateCustomerAddress, saveEventLocationMode } from "@/lib/maps/store";
+import { applyInquiryDelete } from "@/lib/inquiry-delete";
 import { addChangeNotice, caseTarget } from "@/lib/change-notices";
 import { canAccessStore, canEditCaseStore, canSeeAllStores } from "@/lib/auth/permissions";
 import { createInquiryRequest } from "@/lib/inquiry-requests";
@@ -43,12 +44,12 @@ import {
   RECEPTION_ACTION_LABEL,
   RECEPTION_CHANNELS,
   RECEPTION_FIELD_KEYS,
+  RECEPTION_FIELD_LABEL,
   RECEPTION_SOURCE_LABEL,
   RECEPTION_TYPE_LABEL,
   categoryKey,
   normalizeReception,
   receptionFieldsOf,
-  nextPendingReception,
   receptionHref,
   receptionMetaOf,
   receptionRegOf,
@@ -60,6 +61,8 @@ import {
   type ReceptionSource,
 } from "@/lib/reception";
 import { newReceptionDoc, providerLabel, pushReceptionDoc, receptionExtracted } from "@/lib/reception-docs";
+import { inquiryOfReception, receptionDetail, receptionIntake, receptionSourceRef, refreshReceptionInquiry, unfinishedReception, withoutInquiry } from "@/lib/reception-inquiry";
+import { receptionLookup, type ReceptionLookup } from "@/lib/reception-lookup";
 import { assertCaseStore, assertStore, choice, fail, requireActionUser, resolveStoreId, str, withErr, withMsg } from "./guards";
 import { isPlaceText, placeTextOrEmpty } from "@/lib/maps/address";
 import { guessAddKind, parseAddKind } from "@/lib/case-additions";
@@ -71,9 +74,12 @@ import { defaultEventAssignees } from "@/lib/schedule-default";
 
 /**
  * 受付 (すべての問い合わせの共通の入口。src/lib/reception.ts)
- * 取込: 手書きメモの写真・話して入力・文章 → AI が項目と内容の種類を読み取り → 確認待ち
- * 登録: 担当者が確かめて、問い合わせとして登録 (新規案件 / 既存の案件に追加 = Inquiry.caseId。どちらも問い合わせを作る) / 記録だけ / 記録しない。
- * 入口・媒体・担当店舗・担当者は確認の画面で 1 回だけ選び (読み取りの前には聞かない)、紐付け・保存のあとも _reg に残す (お客様のご要望 2026-11-26「■2」「■5」)
+ * 取込: 手書きメモの写真・話して入力・文章 → AI が項目と内容の種類を読み取り → その場で問い合わせ一覧に入る (未対応。src/lib/reception-inquiry.ts)
+ * 登録: 登録の画面でお客様・案件を選んで「登録する」を 1 回押す (pick = 顧客の ID / new)。同じ問い合わせにお客様・媒体・担当店舗などを入れる
+ *   (新規案件 / 既存の案件に追加 = Inquiry.caseId)。足りない項目は全部まとめてその場で知らせる (画面と registerProblems)。
+ *   問い合わせでなければ 記録だけ (仕入先・お客様とのやりとり) / 記録しない = 問い合わせ一覧から外す (削除済みとして残る)
+ * 「確認が必要な受付」の区分と、登録の前に次の受付へ進ませる動きはやめた (お客様のご要望 2026-12-30)
+ * 入口・媒体・担当店舗・担当者は登録の画面で 1 回だけ選び (読み取りの前には聞かない)、直して開き直しても _reg に残す (お客様のご要望 2026-11-26「■2」「■5」)
  */
 
 const LIST = "/inquiries/reception";
@@ -141,9 +147,10 @@ export async function createReception(formData: FormData) {
   const doc = newReceptionDoc({ id, uploadedBy: user.id, storeId, source, channel, fileName: photo?.fileName, text, read, customerId: preset?.id });
   if (caseSum && caseSum.customerId === preset?.id) doc.extracted = { ...(doc.extracted ?? {}), _reg: { caseId: caseSum.id } satisfies ReceptionReg };
   const original = photo ? await storePhoto(user, formData, doc, photo) : undefined;
+  let number = "";
   await mutate((d) => {
     if (original) d.attachments.push(original);
-    pushReceptionDoc(d, doc, user.id);
+    number = pushReceptionDoc(d, doc, user.id).number;
   }).catch(async (err) => {
     if (original) await discardStored(original);
     throw err;
@@ -151,20 +158,24 @@ export async function createReception(formData: FormData) {
   revalidatePath(LIST);
   revalidatePath("/inquiries");
   const href = receptionHref(id);
-  if (read.provider === "error") redirect(withErr(href, `${read.error ?? "AI で読み取れませんでした。"} 内容を入力して登録するか、「もう一度読み取る」を押してください。`));
-  redirect(withMsg(href, `読み取りました (${providerLabel(read.provider)})。内容と登録先を確かめてから登録してください。`));
+  if (read.provider === "error") redirect(withErr(href, `${read.error ?? "AI で読み取れませんでした。"} 問い合わせ ${number} として一覧に入れました。内容を入力して「登録する」を押してください。`));
+  redirect(withMsg(href, `読み取りました (${providerLabel(read.provider)})。問い合わせ ${number} として一覧に入れました。内容を確かめて「登録する」を押してください。`));
 }
 
 function findReception(db: Database, user: User, id: string, back = LIST): CapturedDocument {
   const doc = db.documents.find((d) => d.id === id && d.kind === "reception");
   if (!doc) fail(back, "受付が見つかりません。");
-  assertStore(user, doc.storeId, back);
+  // 問い合わせと同じく、全社員がどの店舗の受付も登録できる (permissions.ts の canEditCaseStore)
+  assertCaseStore(user, doc.storeId, back);
   return doc;
 }
 
-function assertOpen(doc: CapturedDocument, back: string) {
-  if (doc.status === "confirmed") fail(back, "この受付は登録済みです (登録先の画面で修正してください)。");
+function assertOpen(d: Database, doc: CapturedDocument, back: string) {
+  if (doc.status === "confirmed") fail(back, "この問い合わせは登録済みです (問い合わせの画面で修正してください)。");
   if (doc.status === "discarded") fail(back, "この受付は閉じています。");
+  // 画面を開いているあいだに、ほかの画面で対応が進んだ (お客様の紐付け・依頼・日程・対応済み・削除): 上書きしない
+  const inq = inquiryOfReception(d, doc);
+  if (inq && !unfinishedReception(d, inq)) fail(`/inquiries/${inq.id}`, `問い合わせ ${inq.number} は、ほかの画面ですでに対応が進んでいます。内容はこの画面で修正してください。`);
 }
 
 /** もう一度 AI で読み取る (保存してある写真・文章を使う) */
@@ -174,11 +185,14 @@ export async function rereadReception(formData: FormData) {
   const back = receptionHref(id);
   const db = getDb();
   const doc = findReception(db, user, id);
-  assertOpen(doc, back);
+  assertOpen(db, doc, back);
   const meta = receptionMetaOf(doc);
   let input: Parameters<typeof readReception>[1];
   if (meta.source === "photo") {
-    const original = attachmentsOf(db, "document", id)[0];
+    // 元の写真は問い合わせの資料・写真にある (取り込んだときに付け替える。あとから足した写真ではなく取り込んだ写真)
+    const inq = inquiryOfReception(db, doc);
+    const files = [...attachmentsOf(db, "document", id), ...(inq ? attachmentsOf(db, "inquiry", inq.id) : [])];
+    const original = files.find((a) => a.storageKey.startsWith("document/")) ?? files.at(-1);
     const bytes = original ? await readObject(original.storageKey) : null;
     if (!original || !bytes) fail(back, "元の写真が保存されていないため読み直せません。もう一度撮影してください。");
     input = { image: { base64: bytes.toString("base64"), mimeType: original.contentType, fileName: original.fileName } };
@@ -189,10 +203,13 @@ export async function rereadReception(formData: FormData) {
   const read = await withAiContext({ kind: "reception", userId: user.id }, () => readReception(db, input));
   await mutate((d) => {
     const x = findReception(d, user, id);
-    assertOpen(x, back);
-    x.extracted = receptionExtracted(read, meta);
+    assertOpen(d, x, back);
+    // 読み直しても、LINE の相手・メールの印・選んだ値は残す (LINE の続きのメッセージ・同じメールの見分けに使う)
+    const keep = Object.fromEntries(Object.entries(x.extracted ?? {}).filter(([k]) => ["_lineUserId", "_mailKey", "_reg", "_customerCreated", "_customerSeed"].includes(k)));
+    x.extracted = { ...receptionExtracted(read, meta), ...keep };
     x.confidence = read.confidence;
     x.status = read.provider === "error" && meta.source === "photo" ? "failed" : "extracted";
+    refreshReceptionInquiry(d, x);
     addAudit(d, { userId: user.id, action: "update", entity: "document", entityId: id, entityLabel: x.fileName, summary: `受付を読み直し (${providerLabel(read.provider)}${read.error ? `: ${read.error}` : ""})`, storeId: x.storeId });
   });
   revalidatePath(back);
@@ -242,6 +259,7 @@ function regFromForm(formData: FormData, prev: ReceptionReg): ReceptionReg {
   }
   if (formData.has("handoffSent")) next.handoff = formData.get("handoff") === "on";
   if (formData.has("caseId")) next.caseId = str(formData, "caseId") || "new";
+  if (formData.has("pick")) next.pick = str(formData, "pick") || undefined;
   return next;
 }
 
@@ -257,10 +275,12 @@ function applyFields(doc: CapturedDocument, f: ReceptionFields, user: User, chan
 async function saveAndFail(user: User, id: string, f: ReceptionFields, channel: Channel, formData: FormData, back: string, message: string): Promise<never> {
   await mutate((d) => {
     const doc = findReception(d, user, id);
-    assertOpen(doc, back);
+    assertOpen(d, doc, back);
     applyFields(doc, f, user, channel, formData);
-    syncCreatedCustomer(d, user, doc, f);
+    syncCreatedCustomer(d, user, doc, f, doc.linkedId);
+    refreshReceptionInquiry(d, doc);
   });
+  revalidatePath("/inquiries");
   fail(back, message);
 }
 
@@ -351,7 +371,7 @@ function syncCreatedCustomer(d: Database, user: User, doc: CapturedDocument, f: 
   // 直した電話番号がほかのお客様に登録されているとき (読み違いの番号で新規顧客を作っていた): 知らせる
   const digits = [c.phone, ...(c.contacts ?? []).map((y) => y.phone)].map((p) => phoneDigits(p ?? "")).filter((p) => p.length >= 9);
   const other = digits.length ? d.customers.find((y) => y.id !== c.id && digits.some((p) => customerHasPhone(y, p))) : undefined;
-  return `登録した顧客 ${c.code} の情報も直した内容 (${changes.map((y) => fieldLabel("customer", y.field)).join("・")}) にそろえました。${other ? `直した電話番号は ${other.name} 様 (${other.code}) にも登録されています。同じお客様なら「別のお客様にする」で ${other.name} 様に紐付け直してください。` : ""}`;
+  return `登録した顧客 ${c.code} の情報も直した内容 (${changes.map((y) => fieldLabel("customer", y.field)).join("・")}) にそろえました。${other ? `直した電話番号は ${other.name} 様 (${other.code}) にも登録されています。同じお客様なら、登録のあと問い合わせの画面の「紐付け先のお客様を直す」で ${other.name} 様に付け替えてください。` : ""}`;
 }
 
 /**
@@ -366,6 +386,25 @@ function applyChosenBasics(d: Database, user: User, c: Customer, f: ReceptionFie
   if (!rows.length) return undefined;
   const input = Object.fromEntries(rows.map((r) => [r.field, r.memo]));
   return applyCustomerBasics(d, user, c, input, { when: "問合せ登録", reason: `問合せ登録の確認の画面で直した ${rows.map((r) => r.label).join("・")}` });
+}
+
+/** 問い合わせではなかった受付の問い合わせを一覧から外す (mutate の中。記録は「削除済み」として残り、管理者は元に戻せる。src/lib/inquiry-delete.ts) */
+function removeDraft(d: Database, user: User, doc: CapturedDocument, reason: string) {
+  const inq = inquiryOfReception(d, doc);
+  if (!inq || inq.deleted) return;
+  applyInquiryDelete(d, inq, { by: user.id, at: nowIso(), reason });
+  addAudit(d, { userId: user.id, action: "delete", entity: "inquiry", entityId: inq.id, entityLabel: inq.number, summary: `問い合わせ一覧から外しました (${reason})`, storeId: inq.storeId });
+}
+
+/** 元の写真を登録先 (問い合わせ・顧客) の資料・写真に付け替える (取り込んだときは受付か、一覧に入れた問い合わせに付いている) */
+function moveAttachments(d: Database, doc: CapturedDocument, fromInquiryId: string | undefined, to: { type: Attachment["parentType"]; id: string; customerId?: string; storeId: StoreId }) {
+  for (const a of d.attachments) {
+    if (!(a.parentType === "document" && a.parentId === doc.id) && !(fromInquiryId && a.parentType === "inquiry" && a.parentId === fromInquiryId)) continue;
+    a.parentType = to.type;
+    a.parentId = to.id;
+    a.customerId = to.customerId ?? a.customerId;
+    a.storeId = to.storeId;
+  }
 }
 
 function decision(doc: CapturedDocument, d: ReceptionMeta["decision"]) {
@@ -440,23 +479,22 @@ function registerAppointments(d: Database, user: User, inq: Inquiry, list: Recep
 }
 
 /**
- * 問合せ登録の確認の画面の「お客様・案件の確認」(お客様のご要望 2026-11-25「問い合わせ登録時の顧客登録・紐付け」①②):
- * - link (既存のお客様に紐付ける) / new (新規顧客として登録 = その場で顧客を保存する) / unlink (紐付けをやめる)
- * 選んだお客様は受付に残し (_customerId)、そのあとの「問い合わせとして登録する」では、お客様を選び直さない。
- * 新規顧客は、問合せ登録から登録するときは誰でも登録できる (同じお客様の候補があれば「別のお客様です」の確認が要る)。問い合わせはまだ登録しない
+ * 問い合わせのお客様を決める (mutate の中。お客様のご要望 2026-11-25「問い合わせ登録時の顧客登録・紐付け」①②):
+ * - 顧客の ID (既存のお客様に紐付ける) / new (新規顧客として登録 = その場で顧客を保存する) / unlink (紐付けをやめる)
+ * 選んだお客様は受付 (_customerId) と問い合わせに残す。新規顧客は、問合せ登録から登録するときは誰でも登録できる
+ * (同じお客様の候補があれば「別のお客様です」の確認が要る)。
+ * once = 「登録する」1 回でお客様と問い合わせをまとめて登録するとき (お客様のご要望 2026-12-30。選んだ案件はそのお客様の案件なので残す)
  */
-async function chooseReceptionCustomer(user: User, id: string, formData: FormData, f: ReceptionFields, channel: Channel, what: "new" | "unlink" | string): Promise<never> {
-  const back = receptionHref(id);
+function applyCustomerChoice(d: Database, user: User, doc: CapturedDocument, formData: FormData, f: ReceptionFields, channel: Channel, what: "new" | "unlink" | string, back: string, once = false): { message: string; basics?: CustomerBasicsResult } {
   let message = "";
   let basics: CustomerBasicsResult | undefined;
-  await mutate((d) => {
-    const doc = findReception(d, user, id);
-    assertOpen(doc, back);
+  const id = doc.id;
+  const run = () => {
     applyFields(doc, f, user, channel, formData);
     const x = doc.extracted as Record<string, unknown>;
     // 案件の選択はお客様ごと (お客様を変えたら選び直す。お客様の案件を候補に出し直す)
     const reg = receptionRegOf(x._reg);
-    if (what === "unlink" || what !== x._customerId) {
+    if (!once && (what === "unlink" || what !== x._customerId)) {
       delete reg.caseId;
       x._reg = reg;
     }
@@ -484,6 +522,13 @@ async function chooseReceptionCustomer(user: User, id: string, formData: FormDat
           basics = applyCustomerBasics(d, user, c, { address: f.address }, { when: "問合せ登録で紐付けた", reason: `問合せ登録の住所 (${f.address}) で補完`, addressFill: true });
           if (basics.error) basics = undefined;
           else if (c.address !== before) addrNote = `登録の住所を「${c.address}」に補いました (前: ${before || "空欄"})。`;
+        } else if (refine === "differs" && once) {
+          // 登録の画面で「登録の住所もこの住所に直す」にチェックしたときだけ (確かめてから更新)
+          if (formData.get("custAddr") === "on" && canEditCaseStore(user, c.storeId)) {
+            basics = applyCustomerBasics(d, user, c, { address: f.address }, { when: "問合せ登録", reason: `問合せ登録のメモの住所 (${f.address}) に更新` });
+            if (basics.error) fail(back, basics.error);
+            addrNote = c.address !== f.address ? basics.note : `登録の住所を「${c.address}」に直しました。`;
+          }
         } else if (refine === "differs") addrNote = `登録の住所 (${c.address}) とメモの住所 (${f.address}) が違います。住所が変わった場合は「登録の住所を更新する」を押してください。`;
       }
       message = `${c.name} 様 (${c.code}) に紐付けました。${filled ? `${filled} ` : ""}${addrNote}新しいご依頼か、すでにある案件のご連絡かを選んで、内容を確かめてから登録してください。`;
@@ -493,8 +538,8 @@ async function chooseReceptionCustomer(user: User, id: string, formData: FormDat
     // 2 回続けて押したとき (お客様のご連絡 2026-11-30「■1」: 同じお客様が 2 件できた) は、この受付で登録した顧客をそのまま使う
     const already = typeof x._customerCreated === "string" && x._customerId === x._customerCreated ? d.customers.find((c) => c.id === x._customerCreated) : undefined;
     if (already) {
-      const synced = syncCreatedCustomer(d, user, doc, f);
-      message = `新しいお客様 ${already.name} 様 (${already.code}) は登録済みです。${synced}内容を確かめて「問い合わせとして登録する」を押してください。`;
+      const synced = syncCreatedCustomer(d, user, doc, f, doc.linkedId);
+      message = `新しいお客様 ${already.name} 様 (${already.code}) は登録済みです。${synced}内容を確かめて「登録する」を押してください。`;
       return;
     }
     // お名前・住所・電話番号のどれか 1 つで登録できる (お名前が分からなければ「お名前未確認」。あとで顧客の画面で追記。src/lib/customer-basics.ts)
@@ -505,12 +550,12 @@ async function chooseReceptionCustomer(user: User, id: string, formData: FormDat
     // 同じお客様の可能性 (画面の候補・チェックボックスと同じ決め方 = src/lib/reception-dup.ts。町名だけの一致は数えない。お客様のご連絡 2026-11-30「■1」)
     const { matches: dupMatches, sheet } = receptionNewCustomerChecks(d, user, f);
     if (dupMatches.length && formData.get("confirmDuplicate") !== "on") {
-      fail(back, `同じお客様の可能性がある顧客があります (${checksLabel(dupMatches)})。同じお客様なら候補の「このお客様に紐付ける」を、別のお客様なら「上の候補・検索のお客様とは別のお客様です」にチェックしてから「新規顧客として登録」を押してください。`);
+      fail(back, `同じお客様の可能性がある顧客があります (${checksLabel(dupMatches)})。同じお客様なら候補から選び、別のお客様なら「別のお客様として登録する」を押してください。`);
     }
     // 予定表 (スプレッドシート) から移行した予定の仮のお客様 (名字と地区だけ) と同じ人らしいとき: 二重にしないように確かめる (お客様のご連絡 2026-11-27)
     if (sheet.length && formData.get("confirmDuplicate") !== "on") {
       const m = sheet[0];
-      fail(back, `予定表から移行した予定のお客様「${m.customer.name}」様 (${m.customer.code}・${m.reason}) が仮に登録されています。同じお客様なら「予定表から移行した予定のお客様」の「このお客様に紐付ける」を、別のお客様なら「上の候補・検索のお客様とは別のお客様です」にチェックしてから「新規顧客として登録」を押してください。`);
+      fail(back, `予定表から移行した予定のお客様「${m.customer.name}」様 (${m.customer.code}・${m.reason}) が仮に登録されています。同じお客様なら候補から選び、別のお客様なら「別のお客様として登録する」を押してください。`);
     }
     const now = nowIso();
     // お客様の店舗: 確認の画面の担当店舗 (手で選んだとき) > お客様の住所の担当エリア > 受付の店舗
@@ -541,12 +586,38 @@ async function chooseReceptionCustomer(user: User, id: string, formData: FormDat
     // 登録のときの内容 (あとで確認の画面で直したら、顧客情報も同じに直す。ほかの人が顧客の画面で直した項目は変えない。syncCreatedCustomer)
     x._customerSeed = customerSeedOf(f, c.postalCode ?? "");
     addAudit(d, { userId: user.id, action: "create", entity: "customer", entityId: c.id, entityLabel: `${c.code} ${c.name}`, summary: `問合せ登録 (受付) から顧客を登録${dupMatches.length ? ` · 重複候補 ${checksLabel(dupMatches)} を確認済み` : ""}`, storeId });
-    message = `新しいお客様 ${c.name} 様 (${c.code}) を顧客として登録しました。内容を確かめて「問い合わせとして登録する」を押してください。`;
+    message = `新しいお客様 ${c.name} 様 (${c.code}) を顧客として登録しました。内容を確かめて「登録する」を押してください。`;
+  };
+  run();
+  // 問い合わせ一覧のお客様・お名前もそろえる
+  refreshReceptionInquiry(d, doc);
+  return { message, basics };
+}
+
+/** お客様だけを先に決める (問い合わせの登録はそのあと) */
+async function chooseReceptionCustomer(user: User, id: string, formData: FormData, f: ReceptionFields, channel: Channel, what: "new" | "unlink" | string): Promise<never> {
+  const back = receptionHref(id);
+  let r: { message: string; basics?: CustomerBasicsResult } = { message: "" };
+  await mutate((d) => {
+    const doc = findReception(d, user, id);
+    assertOpen(d, doc, back);
+    r = applyCustomerChoice(d, user, doc, formData, f, channel, what, back);
   });
-  await notifyNewApprovals(basics?.approvalId ? [basics.approvalId] : [], user.id);
+  await notifyNewApprovals(r.basics?.approvalId ? [r.basics.approvalId] : [], user.id);
   revalidatePath(back);
   revalidatePath("/customers");
-  redirect(withMsg(back, message));
+  redirect(withMsg(back, r.message));
+}
+
+/** 選んだお客様・お名前などから、候補・案件・注意を探し直す (登録の画面。お客様を選んだとき・お名前や電話番号や住所を直したとき) */
+export async function lookupReception(id: string, values: Record<string, string>, pickedId: string, caseId?: string): Promise<ReceptionLookup | null> {
+  const user = await requireActionUser();
+  const db = getDb();
+  const doc = db.documents.find((d) => d.id === String(id) && d.kind === "reception");
+  if (!doc || !canEditCaseStore(user, doc.storeId)) return null;
+  const clean = Object.fromEntries(Object.entries(values ?? {}).filter(([k, v]) => (RECEPTION_FIELD_KEYS as string[]).includes(k) && k !== "uncertainFields" && typeof v === "string"));
+  const f = normalizeReception({ ...receptionFieldsOf(doc), ...clean });
+  return receptionLookup(db, user, doc, f, { pickedId: String(pickedId ?? ""), ...(caseId ? { caseId: String(caseId) } : {}) });
 }
 
 /**
@@ -559,7 +630,7 @@ async function updateChosenCustomerAddress(user: User, id: string, formData: For
   let basics: CustomerBasicsResult | undefined;
   await mutate((d) => {
     const doc = findReception(d, user, id);
-    assertOpen(doc, back);
+    assertOpen(d, doc, back);
     applyFields(doc, f, user, channel, formData);
     const x = doc.extracted as Record<string, unknown>;
     const c = typeof x._customerId === "string" ? d.customers.find((y) => y.id === x._customerId) : undefined;
@@ -586,7 +657,7 @@ async function updateChosenCustomerBasics(user: User, id: string, formData: Form
   let basics: CustomerBasicsResult | undefined;
   await mutate((d) => {
     const doc = findReception(d, user, id);
-    assertOpen(doc, back);
+    assertOpen(d, doc, back);
     applyFields(doc, f, user, channel, formData);
     const x = doc.extracted as Record<string, unknown>;
     const c = typeof x._customerId === "string" ? d.customers.find((y) => y.id === x._customerId) : undefined;
@@ -613,8 +684,28 @@ async function sendBasicsNotice(basics: CustomerBasicsResult | undefined, user: 
 }
 
 /**
+ * 登録に足りない項目 (全部まとめて知らせる。登録の画面のその場の知らせと同じ決まり。お客様のご要望 2026-12-30「不備はその場でアラートを表示」)。
+ * pick = 登録の画面で選んだお客様 (顧客の ID / new)、customerId = もう決まっているお客様
+ */
+function registerProblems(p: { f: ReceptionFields; pick: string; customerId: string; uncertain: string[]; media?: MediaKey; needsSummary: boolean; lineStore: boolean }): string[] {
+  const out: string[] = [];
+  if (!p.customerId && !p.pick) out.push("お客様を選んでください (登録済みのお客様か「新しいお客様として登録」)");
+  if (!p.customerId && p.pick === "new") {
+    const missing = basicsMissingError({ name: p.f.customerName || p.f.companyName, phone: p.f.phone || p.f.otherPhone, address: p.f.address || p.f.siteAddress });
+    if (missing) out.push(missing.replace(/。$/, ""));
+  }
+  if (p.needsSummary && !p.f.summary) out.push("用件 (要約) を入力してください");
+  if (!p.media) out.push(MEDIA_REQUIRED.replace(/。$/, ""));
+  if (p.lineStore) out.push("LINE からの問い合わせは、担当店舗を選んでください");
+  if (p.uncertain.length) out.push(`読み取りに自信がない項目 (${p.uncertain.map((k) => RECEPTION_FIELD_LABEL[k as keyof ReceptionFields] ?? k).join("・")}) を、メモ・会話と見比べて確かめてください`);
+  return out;
+}
+
+/**
  * 受付を保存・登録する。intent = save (直した内容を保存) / inquiry (問い合わせ。caseId = "new" か追加する案件の ID) /
- * case (登録先で選んだ案件・案件番号に問い合わせを追加) / record / dismiss。quick = link:<顧客> / new / unlink / case:<案件>
+ * case (案件・案件番号を指定して問い合わせを追加) / record (仕入先・お客様とのやりとりだけ) / dismiss (問い合わせではない)。
+ * pick = 登録の画面で選んだお客様 (顧客の ID / new)。お客様の紐付け・新規の登録と問い合わせの登録を 1 回で行う。
+ * quick = link:<顧客> / new / unlink / addr / basics (お客様だけを先に決める) / case:<案件>
  */
 export async function registerReception(formData: FormData) {
   const user = await requireActionUser();
@@ -627,11 +718,11 @@ export async function registerReception(formData: FormData) {
   const linkTo = quick.startsWith("link:") ? quick.slice("link:".length) : quick.startsWith("inquiry:") ? quick.slice("inquiry:".length) : undefined;
   const quickCase = quick.startsWith("case:") ? quick.slice("case:".length) : undefined;
   const db0 = getDb();
-  const doc0 = findReception(db0, user, id);
-  assertOpen(doc0, back);
+  let doc0 = findReception(db0, user, id);
+  assertOpen(db0, doc0, back);
   const prev = receptionFieldsOf(doc0);
   const f = editedFields(formData, prev);
-  const meta0 = receptionMetaOf(doc0);
+  let meta0 = receptionMetaOf(doc0);
   const channel = channelOf(formData, meta0.channel);
   const confirmed = formData.get("confirmedUncertain") === "on";
   if (quick === "addr") return updateChosenCustomerAddress(user, id, formData, f, channel);
@@ -644,21 +735,23 @@ export async function registerReception(formData: FormData) {
     let basics: CustomerBasicsResult | undefined;
     await mutate((d) => {
       const doc = findReception(d, user, id);
-      assertOpen(doc, back);
+      assertOpen(d, doc, back);
       applyFields(doc, f, user, channel, formData);
       addAudit(d, { userId: user.id, action: "update", entity: "document", entityId: id, entityLabel: doc.fileName, summary: "受付の内容を確認・修正", storeId: doc.storeId });
       // 直した内容を顧客情報にも (お客様のご要望 2026-12-07「■5」)
-      synced = syncCreatedCustomer(d, user, doc, f);
+      synced = syncCreatedCustomer(d, user, doc, f, doc.linkedId);
       const cid = receptionMetaOf(doc).customerId;
       const chosen = !synced && cid && (doc.extracted as Record<string, unknown>)._customerCreated !== cid ? d.customers.find((c) => c.id === cid) : undefined;
       if (chosen && !isPlaceholderCustomer(chosen)) {
         basics = applyChosenBasics(d, user, chosen, f, formData);
         if (basics?.error) fail(back, basics.error);
       }
+      refreshReceptionInquiry(d, doc);
     });
     await sendBasicsNotice(basics, user);
     await notifyNewApprovals(basics?.approvalId ? [basics.approvalId] : [], user.id);
     revalidatePath(back);
+    revalidatePath("/inquiries");
     if (synced || basics?.note) revalidatePath("/customers");
     redirect(withMsg(back, `修正を保存しました。${synced}${basics?.note ? ` ${basics.note}` : ""}`));
   }
@@ -667,22 +760,21 @@ export async function registerReception(formData: FormData) {
     const note = str(formData, "dismissNote").slice(0, 200) || (f.callType ? RECEPTION_TYPE_LABEL[f.callType] : "");
     await mutate((d) => {
       const doc = findReception(d, user, id);
-      assertOpen(doc, back);
+      assertOpen(d, doc, back);
       applyFields(doc, f, user, channel);
       doc.status = "discarded";
       decision(doc, { action: "dismiss", at: nowIso(), by: user.id, note });
       addAudit(d, { userId: user.id, action: "status", entity: "document", entityId: id, entityLabel: doc.fileName, summary: `受付を記録せずに閉じる (${note || "理由なし"})`, storeId: doc.storeId });
+      removeDraft(d, user, doc, `問い合わせではない${note ? ` (${note})` : ""}`);
     });
     revalidatePath(LIST);
     revalidatePath("/inquiries");
-    const next = nextPendingReception(getDb(), user, id);
-    redirect(withMsg(next ? `${receptionHref(next.id)}?need=1` : LIST, next ? "受付を閉じました。次の確認が必要な受付です。" : "受付を閉じました (問い合わせ・やりとりには記録していません)。"));
+    redirect(withMsg("/inquiries", "問い合わせではない内容として、一覧から外しました (間違えたときは、一覧の検索で「削除済み」から探せます)。"));
   }
 
-  // 登録する前に、AI が自信がないとした項目を確かめてもらう
-  if (prev.uncertainFields.length && !confirmed) {
-    return saveAndFail(user, id, f, channel, formData, back, "読み取りに自信がない項目 (黄色) があります。修正は保存しました。メモ・会話と見比べて確かめ、「確認しました」にチェックを入れてから登録してください。");
-  }
+  const uncertain = prev.uncertainFields.length && !confirmed ? prev.uncertainFields : [];
+  // 仕入先・お客様とのやりとりだけを残すとき: 自信がない項目を確かめてもらう
+  if (intent === "record" && uncertain.length) return saveAndFail(user, id, f, channel, formData, back, `読み取りに自信がない項目 (${uncertain.map((k) => RECEPTION_FIELD_LABEL[k as keyof ReceptionFields] ?? k).join("・")}) を、メモ・会話と見比べて確かめてから、もう一度押してください。`);
 
   const receivedAt = receivedAtOf(f, doc0, meta0, back);
   const urgent = f.urgency === "high";
@@ -718,18 +810,41 @@ export async function registerReception(formData: FormData) {
     }
     const add0 = caseRef ? caseForAdd(db0, user, caseRef, undefined, { record: pickedRecord }) : undefined;
     if (add0 && "error" in add0) return saveAndFail(user, id, f, channel, formData, back, add0.error);
-    if (intent === "inquiry" && !f.summary) return saveAndFail(user, id, f, channel, formData, back, "用件 (要約) を入力してください。");
     const summary = f.summary || (add0 ? `案件 ${add0.number} の連絡` : "");
-    // 媒体は必須 (確認の画面で 1 回だけ選ぶ。既存の案件に追加するときは、選ばなければ案件の媒体)
+    // 媒体は必須 (登録の画面で 1 回だけ選ぶ。既存の案件に追加するときは、選ばなければ案件の媒体)
     const media = readMedia(formData, add0?.media);
-    if (!media) return saveAndFail(user, id, f, channel, formData, back, MEDIA_REQUIRED);
+    // 登録の画面で選んだお客様 (「登録する」1 回で、お客様の紐付け・新規の登録と問い合わせの登録をまとめて行う。お客様のご要望 2026-12-30)
+    const pick = intent === "inquiry" ? str(formData, "pick") : "";
+    const lineStore = meta0.source === "line" && !add0 && ["", "hq"].includes(str(formData, "storeId"));
+    // 足りない項目は 1 つずつではなく、全部まとめてその場で知らせる
+    const problems = registerProblems({ f, pick, customerId: pick ? "" : (meta0.customerId ?? (intent === "case" ? (add0?.customerId ?? "") : "")), uncertain, media, needsSummary: intent === "inquiry", lineStore });
+    if (problems.length || !media) return saveAndFail(user, id, f, channel, formData, back, `まだ登録できません。${problems.length > 1 ? `次の ${problems.length} つを直して、もう一度「登録する」を押してください: ${problems.map((t, i) => `${i + 1}. ${t}`).join(" ")}` : `${problems[0] ?? "媒体を選んでください"}。直したら、もう一度「登録する」を押してください。`} (入力した内容は残っています)`);
+    const alreadyCreated = Boolean(meta0.customerId) && (doc0.extracted as Record<string, unknown>)?._customerCreated === meta0.customerId;
+    if (pick === "new" && !alreadyCreated && formData.get("confirmDuplicate") !== "on") {
+      // 同じお客様らしい登録があるとき: 内容を残して、候補を出し直す (二重の登録を防ぐ。src/lib/reception-dup.ts)
+      const dup = receptionNewCustomerChecks(withoutInquiry(db0, doc0.linkedId), user, f);
+      const names = [...dup.matches.map((m) => `${m.name} 様 (${m.code})`), ...dup.sheet.map((m) => `${m.customer.name} 様 (${m.customer.code}・予定表から移行)`)].slice(0, 3);
+      if (names.length) return saveAndFail(user, id, f, channel, formData, back, `同じお客様の可能性がある登録があります: ${names.join("、")}。同じお客様なら上の候補から選び、別のお客様ならもう一度「登録する」を押して「別のお客様として登録する」を選んでください (入力した内容は残っています)。`);
+    }
+    let pickedBasics: CustomerBasicsResult | undefined;
+    if (pick) {
+      await mutate((d) => {
+        const doc = findReception(d, user, id);
+        assertOpen(d, doc, back);
+        pickedBasics = applyCustomerChoice(d, user, doc, formData, f, channel, pick, back, true).basics;
+      });
+      doc0 = findReception(getDb(), user, id);
+      meta0 = receptionMetaOf(doc0);
+      await sendBasicsNotice(pickedBasics, user);
+      await notifyNewApprovals(pickedBasics?.approvalId ? [pickedBasics.approvalId] : [], user.id);
+    }
     // お客様は必ず決める (紐付けた既存のお客様か、この画面で登録した新規顧客。案件番号で案件を選んだときは案件のお客様)。
     // お客様のない問い合わせは登録しない (お客様のご要望 2026-11-25「③」)
     const customerId = meta0.customerId ?? (intent === "case" ? add0?.customerId : undefined) ?? "";
-    if (!customerId) return saveAndFail(user, id, f, channel, formData, back, "先に上の「お客様・案件の確認」で、既存のお客様に紐付けるか「新規顧客として登録」を押してください (問い合わせは必ずお客様に紐付けて保存します)。入力した内容は保存しました。");
+    if (!customerId) return saveAndFail(user, id, f, channel, formData, back, "お客様を選んでください (登録済みのお客様か「新しいお客様として登録」)。入力した内容は残っています。");
     // 予定表から移行した仮のお客様の案件は、選んだお客様の案件にする (下の adoptPlaceholderCase。お客様のご連絡 2026-11-27)
-    if (add0?.customerId && add0.customerId !== customerId && !isPlaceholderCustomer(db0.customers.find((c) => c.id === add0.customerId))) return saveAndFail(user, id, f, channel, formData, back, `案件 ${add0.number} は、紐付けたお客様の案件ではありません。案件を選び直すか、お客様を確かめてください。入力した内容は保存しました。`);
-    const createdCustomer = meta0.customerId && (doc0.extracted as Record<string, unknown>)?._customerCreated === meta0.customerId ? db0.customers.find((c) => c.id === meta0.customerId)?.code ?? "" : "";
+    if (add0?.customerId && add0.customerId !== customerId && !isPlaceholderCustomer(getDb().customers.find((c) => c.id === add0.customerId))) return saveAndFail(user, id, f, channel, formData, back, `案件 ${add0.number} は、紐付けたお客様の案件ではありません。案件を選び直すか、お客様を確かめてください。入力した内容は保存しました。`);
+    const createdCustomer = meta0.customerId && (doc0.extracted as Record<string, unknown>)?._customerCreated === meta0.customerId ? getDb().customers.find((c) => c.id === meta0.customerId)?.code ?? "" : "";
     let appointmentNote = "";
     let quietNote = "";
     let handoffLabel = "";
@@ -742,11 +857,13 @@ export async function registerReception(formData: FormData) {
     const handoff = formData.get("handoff") === "on" || (intent === "case" && formData.get("notifyOwner") === "on");
     // 問い合わせのみ (履歴として残し、未対応に含めない・担当者と店舗に知らせない。お客様のご要望 2026-11-29「次の対応は不要」→ 2026-12-02 夜「■4 問い合わせのみ」)
     const noAction = formData.get("noAction") === "on" || formData.get("noAction") === "1";
-    const inqId = newId("inq");
+    // 取り込んだときに一覧に入れた問い合わせに、お客様・媒体・担当店舗などを入れる (番号はそのまま。src/lib/reception-inquiry.ts)
+    const inqId = inquiryOfReception(getDb(), doc0)?.id ?? newId("inq");
     newInquiryId = inqId;
     await mutate((d) => {
       const doc = findReception(d, user, id);
-      assertOpen(doc, back);
+      assertOpen(d, doc, back);
+      const draft = inquiryOfReception(d, doc);
       const found = caseRef ? caseForAdd(d, user, caseRef, undefined, { record: pickedRecord }) : undefined;
       if (found && "error" in found) fail(back, found.error);
       let add: CaseAdd | undefined = found;
@@ -801,22 +918,10 @@ export async function registerReception(formData: FormData) {
       // 印・記号だけ (メモの丸印など) は施工現場にしない (maps/address.ts の isPlaceText)
       const siteRead = placeTextOrEmpty(f.siteAddress);
       const siteAddress = siteRead && siteRead !== (customer.address || f.address) ? siteRead : undefined;
-      const detail = [
-        f.detail,
-        f.desiredDate ? `希望の日時: ${f.desiredDate}` : "",
-        ...f.appointments.filter((a) => !a.register || !isDateKey(a.date)).map((a) => `メモの日程 (予定は未登録): ${a.text || `${a.date} ${a.time || (a.slot === "am" ? "午前" : a.slot === "pm" ? "午後" : "")}`.trim()}`),
-        siteAddress ? `施工現場: ${siteAddress}` : "",
-        f.otherPhone ? `ほかの電話番号: ${f.otherPhone}` : "",
-        f.mediaText ? `当社を知ったきっかけ (聞いた言葉): ${f.mediaText}` : "",
-        f.staffName ? `受けた人: ${f.staffName}` : "",
-        `[受付 (${RECEPTION_SOURCE_LABEL[meta0.source]}) から登録]`,
-      ]
-        .filter(Boolean)
-        .join("\n");
-      const intake: InquiryIntake = { name: f.customerName || undefined, kana: f.kana || undefined, phone: f.phone || undefined, callbackPhone: f.otherPhone || undefined, email: f.email || undefined, postalCode: f.postalCode || undefined, address: f.address || undefined, desiredDate: f.desiredDate || undefined, urgency: f.urgency || undefined, mediaText: f.mediaText || undefined, recordingUrl: meta0.call?.recordingUrl, externalId: meta0.call?.id };
-      const inq: Inquiry = {
+      const detail = receptionDetail(f, meta0, siteAddress);
+      const fresh: Inquiry = {
         id: inqId,
-        number: nextNumber(d, "INQ", d.inquiries, toDateKey(new Date(receivedAt))),
+        number: draft?.number ?? nextNumber(d, "INQ", d.inquiries, toDateKey(new Date(receivedAt))),
         customerId: customer.id,
         contactName,
         contactPhone: f.phone || customer.phone || undefined,
@@ -831,26 +936,28 @@ export async function registerReception(formData: FormData) {
         receivedAt,
         nextAction: `${urgent ? "至急: " : ""}${f.callback === "要" || channel === "phone" || channel === "mobile" ? "折返しの電話" : add ? "お客様へ連絡" : "お客様へ連絡 (見積・現地調査の日程)"}`,
         nextActionDue: toDateKey(new Date()),
-        createdBy: user.id,
+        // 自動で届いた問い合わせ (メール・LINE・電話のシステム) は、登録した人が登録した記録になる (以前と同じ)
+        createdBy: draft && d.users.some((u) => u.id === draft.createdBy) ? draft.createdBy : user.id,
         updatedAt: now,
         media,
         source: "app",
-        sourceRef: typeof (doc.extracted as Record<string, unknown> | undefined)?._lineUserId === "string" ? `line:${(doc.extracted as Record<string, unknown>)._lineUserId}` : `reception:${doc.id}`,
+        sourceRef: receptionSourceRef(doc),
         // 施工現場の住所 (依頼主の住所と違うとき。お客様のご要望 2026-11-25「⑨」)
         siteAddress,
         // 既存の案件に追加した問い合わせ (src/lib/case-group.ts)。問い合わせ一覧・案件の画面のどちらにも出る。
         // 追加の内容 (src/lib/case-additions.ts。お客様のご要望 2026-11-28「■5」): 日程の変更は予定表の画面の「追加問い合わせ」に出さない
         ...(add ? { caseId: add.caseId, addKind: parseAddKind(str(formData, "addKind")) ?? guessAddKind(`${summary}\n${detail}`) } : {}),
       };
-      const cleanIntake = Object.fromEntries(Object.entries(intake).filter(([, v]) => v !== undefined && v !== "")) as InquiryIntake;
-      if (Object.keys(cleanIntake).length) inq.intake = cleanIntake;
+      const intake = receptionIntake(f, meta0);
+      if (intake) fresh.intake = intake;
+      const inq = draft ? Object.assign(draft, fresh) : fresh;
       // 先方の担当者 (法人・施設。選んだ担当者・新しく登録した担当者。お客様のご要望 2026-12-03)
       const person = personFromForm(customer, (n) => str(formData, n), () => newId("cc"));
       if (person.error) fail(back, person.error);
       if (person.personId) inq.customerPersonId = person.personId;
       if (person.added) addAudit(d, { userId: user.id, action: "update", entity: "customer", entityId: customer.id, entityLabel: `${customer.code} ${customer.name}`, summary: `先方の担当者を登録: ${personName(person.added)} (問合せ登録 ${inq.number} から)`, storeId: customer.storeId, changes: [{ field: "persons", before: null, after: contactLine(person.added) }] });
-      d.inquiries.push(inq);
-      addAudit(d, { userId: user.id, action: "create", entity: "inquiry", entityId: inqId, entityLabel: inq.number, summary: `受付から問い合わせを登録 (${contactName} / ${summary} / ${CHANNEL_LABEL[channel]} / 媒体: ${MEDIA_LABEL[media]}${add ? ` / 既存の案件 ${add.number} に追加` : ""})`, storeId });
+      if (!draft) d.inquiries.push(inq);
+      addAudit(d, { userId: user.id, action: draft ? "update" : "create", entity: "inquiry", entityId: inqId, entityLabel: inq.number, summary: `受付から問い合わせを登録 (${contactName} / ${summary} / ${CHANNEL_LABEL[channel]} / 媒体: ${MEDIA_LABEL[media]}${add ? ` / 既存の案件 ${add.number} に追加` : ""})`, storeId });
       // この受付で登録したお客様 (ほかの記録がまだない) は、問い合わせの担当店舗のお客様にそろえる。
       // 2026-12-01: 新規顧客の登録の時点の店舗 (登録した人の店舗) のまま、問い合わせだけ担当店舗になり、店舗をまたいだお客様になっていた
       if (createdCustomer && customer.storeId !== storeId && !customerHasOtherRecords(d, customer.id, inqId)) {
@@ -869,7 +976,7 @@ export async function registerReception(formData: FormData) {
         const added = addInquiryPhone(d, user, customer, ph, `問合せ登録 ${inq.number} で聞いた番号`);
         if (added) addedPhones.push(added);
       }
-      relinkDocumentAttachments(d, doc.id, { type: "inquiry", id: inqId, customerId: customer.id, storeId });
+      moveAttachments(d, doc, draft?.id, { type: "inquiry", id: inqId, customerId: customer.id, storeId });
       const lineUserId = typeof (doc.extracted as Record<string, unknown> | undefined)?._lineUserId === "string" ? String((doc.extracted as Record<string, unknown>)._lineUserId) : "";
       if (lineUserId && !customer.lineId) {
         customer.lineId = lineUserId;
@@ -927,7 +1034,7 @@ export async function registerReception(formData: FormData) {
     const customerId = str(formData, "recordCustomerId");
     await mutate((d) => {
       const doc = findReception(d, user, id);
-      assertOpen(doc, back);
+      assertOpen(d, doc, back);
       const supplier = supplierId ? d.suppliers.find((s) => s.id === supplierId) : undefined;
       const customer = customerId ? d.customers.find((c) => c.id === customerId) : undefined;
       if (supplierId && !supplier) fail(back, "仕入先・協力業者が見つかりません。");
@@ -942,14 +1049,15 @@ export async function registerReception(formData: FormData) {
       d.commLogs.push(log);
       if (customer) {
         customer.updatedAt = now;
-        relinkDocumentAttachments(d, doc.id, { type: "customer", id: customer.id, customerId: customer.id, storeId: customer.storeId });
+        moveAttachments(d, doc, inquiryOfReception(d, doc)?.id, { type: "customer", id: customer.id, customerId: customer.id, storeId: customer.storeId });
       }
       doc.status = "confirmed";
+      const label = supplier ? `仕入先・協力業者「${supplier.name}」` : `お客様「${customer!.name}」`;
+      removeDraft(d, user, doc, `問い合わせではないため、${label}とのやりとりとして記録`);
       if (customer) {
         doc.linkedType = "customer";
         doc.linkedId = customer.id;
       }
-      const label = supplier ? `仕入先・協力業者「${supplier.name}」` : `お客様「${customer!.name}」`;
       const target = supplier ? `/suppliers/${supplier.id}` : `/customers/${customer!.id}`;
       decision(doc, { action: "record", at: now, by: user.id, targetType: supplier ? "supplier" : "customer", targetId: supplier?.id ?? customer!.id, label, href: target });
       addAudit(d, { userId: user.id, action: "create", entity: "comm", entityId: log.id, entityLabel: supplier?.name ?? customer!.name, summary: `受付をやりとりとして記録 (${label} / ${CHANNEL_LABEL[channel]})`, storeId });
@@ -972,8 +1080,6 @@ export async function registerReception(formData: FormData) {
   revalidatePath(LIST);
   revalidatePath("/inquiries");
   if (href) revalidatePath(href);
-  const next = nextPendingReception(getDb(), user, id);
-  if (next) redirect(withMsg(`${receptionHref(next.id)}?need=1`, `${message || RECEPTION_ACTION_LABEL[intent as ReceptionAction]} 次の確認が必要な受付です。`, scheduleLink));
-  redirect(withMsg(href || LIST, message || RECEPTION_ACTION_LABEL[intent as ReceptionAction], scheduleLink));
+  redirect(withMsg(href || "/inquiries", message || RECEPTION_ACTION_LABEL[intent as ReceptionAction], scheduleLink));
 }
 

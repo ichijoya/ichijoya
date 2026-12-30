@@ -23,8 +23,8 @@ const TYPES = /^audio\/(webm|ogg|mp4|mpeg|mp3|wav|x-wav|wave|m4a|x-m4a|aac|flac|
 const EXTS = /\.(webm|ogg|oga|mp4|m4a|mp3|mpeg|mpga|wav|aac|flac)$/i;
 
 /**
- * 通話の録音のファイル (会社の電話の録音装置・スマートフォンの通話録音) → 文字起こし → 受付の読み取り → 確認待ちの受付
- * POST (multipart) file=<録音> storeId=<店舗> channel=<入口>。ログインした社員だけ。応答: { href } (受付の確認画面)
+ * 通話の録音のファイル (会社の電話の録音装置・スマートフォンの通話録音) → 文字起こし → 受付の読み取り → 問い合わせ一覧 (未対応)
+ * POST (multipart) file=<録音> storeId=<店舗> channel=<入口>。ログインした社員だけ。応答: { href } (登録の画面)
  * 録音の本体は保存しない (文字起こしだけを受付に残す)
  */
 export async function POST(req: Request) {

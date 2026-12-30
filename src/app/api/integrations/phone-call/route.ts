@@ -9,6 +9,7 @@ import { withAiContext } from "@/lib/ai/usage";
 import { toDateKey } from "@/lib/format";
 import { normalizeReception, receptionHref, type ReceptionMeta } from "@/lib/reception";
 import { newReceptionDoc, pushReceptionDoc, storeOfCall } from "@/lib/reception-docs";
+import { inquiryOfReception } from "@/lib/reception-inquiry";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -21,9 +22,9 @@ export const maxDuration = 60;
  *   本文: JSON。通話 ID (callId / id)・発信元 (from)・着信先 (to)・向き (direction: inbound / outbound)・開始 (startedAt)・
  *         長さ (duration 秒)・文字起こし (transcript: 文字列か [{speaker, text}])・要約 (summary)・録音の URL (recordingUrl。https のみ)・
  *         内線 (extension)・受けた社員 (staff: メール・名前)・店舗 (store)。項目名の違いは normalizeIntake (src/lib/ai-intake.ts) と同じに吸収する
- *   動き: AI が会話から項目と内容の種類 (新しい問い合わせ / 進行中の案件 / 仕入先 / 営業電話 …) を読み取り、確認待ちの受付にする。
- *         問い合わせ・案件の記録には、担当者が受付の画面で確かめてから登録する (AI の判定だけでは登録しない)
- *   応答: { ok: true, receptionId, href, duplicate? }。同じ通話 ID は 1 件だけ。文字起こしが短すぎる通話 (無言・すぐ切れた) は登録しない (skipped)
+ *   動き: AI が会話から項目と内容の種類 (新しい問い合わせ / 進行中の案件 / 仕入先 / 営業電話 …) を読み取り、問い合わせ一覧に入れる (未対応)。
+ *         お客様の紐付け・媒体などは、担当者が開いて「登録する」を押したときに入る (AI の判定だけではお客様に紐付けない)
+ *   応答: { ok: true, receptionId, inquiryId, inquiryNumber, href, duplicate? }。同じ通話 ID は 1 件だけ。文字起こしが短すぎる通話 (無言・すぐ切れた) は登録しない (skipped)
  */
 export async function POST(req: Request) {
   const secret = phoneIntakeSecret();
@@ -59,7 +60,12 @@ export async function POST(req: Request) {
   if (text.replace(/\s/g, "").length < 15) return NextResponse.json({ ok: true, skipped: "no transcript" });
   const db = await syncDb();
   const id = callId ? `doc_call_${callId}`.slice(0, 80) : "";
-  if (id && db.documents.some((d) => d.id === id)) return NextResponse.json({ ok: true, receptionId: id, href: receptionHref(id), duplicate: true });
+  const inquiryFields = (docId: string) => {
+    const doc = getDb().documents.find((d) => d.id === docId);
+    const inq = doc ? inquiryOfReception(getDb(), doc) : undefined;
+    return inq ? { inquiryId: inq.id, inquiryNumber: inq.number } : {};
+  };
+  if (id && db.documents.some((d) => d.id === id)) return NextResponse.json({ ok: true, receptionId: id, ...inquiryFields(id), href: receptionHref(id), duplicate: true });
   const call: ReceptionMeta["call"] = {
     id: callId || undefined,
     from: input?.phone ?? domesticPhone(val(["from", "caller"])) ?? undefined,
@@ -83,5 +89,5 @@ export async function POST(req: Request) {
     pushReceptionDoc(d, doc, SYSTEM_USER);
     return true;
   });
-  return NextResponse.json({ ok: true, receptionId: docId, href: receptionHref(docId), ...(created ? {} : { duplicate: true }), store: getDb().stores.find((s) => s.id === storeId)?.name });
+  return NextResponse.json({ ok: true, receptionId: docId, ...inquiryFields(docId), href: receptionHref(docId), ...(created ? {} : { duplicate: true }), store: getDb().stores.find((s) => s.id === storeId)?.name });
 }

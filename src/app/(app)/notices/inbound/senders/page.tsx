@@ -88,7 +88,7 @@ export default async function MailSendersPage() {
         <ol className="list-decimal space-y-1.5 pl-5 text-sm text-ink-2" data-testid="mail-rules">
           <li><span className="font-medium text-ink">登録した差出人のメール</span>: 「届いたメッセージ」に表示し、右上のベルで知らせます。お客様のメールはその店舗に、仕入先・協力業者のメールは発注した社員に、ここに登録した差出人のメールは「知らせる店舗」(空欄は本部・管理者) に知らせます。</li>
           <li><span className="font-medium text-ink">協力業者様の見積書・仕入先の請求書・PayPay のお知らせ</span>: 差出人の登録に関係なく、それぞれの画面 (届いた見積書・請求書の受信箱・PayPay・カードの照合) に取り込みます。</li>
-          <li><span className="font-medium text-ink">ホームページのお問い合わせ</span>: {formMailOn(set) ? "問合せ登録の確認待ちに自動で入ります (AI が内容を読み取り、営業・広告は「営業」と表示します)。" : "取り込みはオフです (受信の設定でオンにできます)。"}</li>
+          <li><span className="font-medium text-ink">ホームページのお問い合わせ</span>: {formMailOn(set) ? "問い合わせ一覧に自動で入ります (AI が内容を読み取り、営業・広告らしいものは「営業の可能性」と表示します)。" : "取り込みはオフです (受信の設定でオンにできます)。"}</li>
           <li><span className="font-medium text-ink">登録のない差出人のメール (迷惑メール・広告・メールマガジン)</span>: 「届いたメッセージ」には表示しません。<Link href="/notices/inbound/check" className="text-accent hover:underline">メールの確認</Link>に、業務のメールの可能性があるものを上にして並べますので、必要な差出人だけをそこから登録できます。</li>
           <li><span className="font-medium text-ink">一畳屋のアドレスを名乗る偽のメール</span>: メールサーバーの送信元の確認に通らないものは表示しません。</li>
         </ol>

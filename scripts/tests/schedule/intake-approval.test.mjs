@@ -140,7 +140,7 @@ ok(m.customers.some((c) => c.customer.id === real.id && c.level !== "name"), "�
 // お客様のご要望 2026-11-25「問い合わせ登録時の顧客登録・紐付け」: 最初にお客様を決めて (紐付け・新規顧客の登録はその場で完了)、そのあと選び直さずに登録する
 let r = await act(manager, () => RA.registerReception(form({ id: doc.id, quick: `link:${real.id}`, confirmedUncertain: "on" })));
 let inq = db().inquiries.find((i) => i.sourceRef === `reception:${doc.id}`);
-eq([r.err, inq, R.receptionMetaOf(db().documents.find((x) => x.id === doc.id)).customerId], [null, undefined, real.id], `「このお客様に紐付ける」でお客様が決まる (問い合わせはまだ) (${r.msg ?? r.err})`);
+eq([r.err, inq?.customerId, db().documents.find((x) => x.id === doc.id).status, R.receptionMetaOf(db().documents.find((x) => x.id === doc.id)).customerId], [null, real.id, "extracted", real.id], `お客様だけを先に決められる (一覧の問い合わせにもお客様が入る・登録はまだ) (${r.msg ?? r.err})`);
 r = await act(manager, () => RA.registerReception(form({ id: doc.id, intent: "inquiry", summary: "畳の表替え6畳", media: "repeat", confirmedUncertain: "on" })));
 inq = db().inquiries.find((i) => i.sourceRef === `reception:${doc.id}`);
 eq([r.err, inq?.customerId], [null, real.id], "続けて「問い合わせとして登録する」(お客様を選び直さない)");
@@ -176,7 +176,7 @@ if (staff) {
   const c0 = db().customers.length;
   // 問合せ登録からは、顧客を登録できない設定の社員でも新規顧客を登録する (問い合わせは必ずお客様に紐付けて残す。お客様のご要望 2026-11-25)
   r = await act(staff, () => RA.registerReception(form({ id: doc.id, intent: "inquiry", summary: "障子の張り替え", media: "unknown", confirmedUncertain: "on" })));
-  ok(/先に上の「お客様・案件の確認」/.test(r.err ?? "") && !db().inquiries.some((i) => i.sourceRef === `reception:${doc.id}`), "お客様を決めずに問い合わせは登録しない (お客様のない問い合わせを作らない)");
+  ok(/お客様を選んでください/.test(r.err ?? "") && db().documents.find((x) => x.id === doc.id).status === "extracted" && db().inquiries.some((i) => i.sourceRef === `reception:${doc.id}` && i.status === "new" && !i.customerId), "お客様を選ばずに「登録する」→ その場で知らせる (問い合わせは未対応のまま一覧に残る)");
   r = await act(staff, () => RA.registerReception(form({ id: doc.id, quick: "new", confirmedUncertain: "on", customerName: "高宮 二郎", phone: "080-2468-1357", address: "熊本県合志市須屋9999-1" })));
   ok(!clerk && !r.err && db().customers.length === c0 + 1, `顧客を登録できない設定の店舗スタッフも、問合せ登録では新規顧客を登録できる (${r.msg ?? r.err})`);
   r = await act(staff, () => RA.registerReception(form({ id: doc.id, intent: "inquiry", summary: "障子の張り替え", media: "unknown", confirmedUncertain: "on" })));

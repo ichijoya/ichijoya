@@ -21,7 +21,7 @@ import { fail, requireActionUser, safeReturn, str, withMsg } from "./guards";
 /**
  * 外部から届いたメッセージの通知の設定 (設定 → 外部連携・AI。管理者)。src/lib/inbound/feed.ts
  * - メールの受信を通知する (オン・オフ)・今すぐ確認
- * - ホームページのお問い合わせのメールを問合せ登録に取り込む (オン・オフ)
+ * - ホームページのお問い合わせのメールを問い合わせ一覧に取り込む (オン・オフ)
  * - メールを表示する差出人の登録・変更・削除 (本部・管理者。src/lib/inbound/senders.ts。お客様のご質問 2026-12-10「■15」)
  * - Slack のチャンネル → 知らせる店舗
  */
@@ -134,7 +134,7 @@ export async function setSlackChannelStore(formData: FormData) {
   redirect(withMsg(back, "Slack のチャンネルの知らせる先を変更しました (これから届くメッセージから)。"));
 }
 
-/** ホームページのお問い合わせのメール (フォーム) を問合せ登録の確認待ちに取り込む (オン・オフ。既定はオン) */
+/** ホームページのお問い合わせのメール (フォーム) を問い合わせ一覧に取り込む (オン・オフ。既定はオン) */
 export async function setFormMail(formData: FormData) {
   const user = await requireActionUser();
   const back = safeReturn(str(formData, "returnTo"), BACK);
@@ -147,7 +147,7 @@ export async function setFormMail(formData: FormData) {
     addAudit(db, { userId: user.id, action: "update", entity: "settings", entityId: INBOUND_SETTINGS_ID, entityLabel: "外部から届いたメッセージの通知", summary: on ? "ホームページのお問い合わせのメールの取り込みをオンにしました" : "ホームページのお問い合わせのメールの取り込みをオフにしました", changes: [{ field: "formMail", before, after: on }] });
   });
   revalidatePath("/", "layout");
-  redirect(withMsg(back, on ? "ホームページのお問い合わせのメールを、問合せ登録の確認待ちに取り込むようにしました。" : "ホームページのお問い合わせのメールの取り込みをやめました (メールボックスにはこれまでどおり届きます)。"));
+  redirect(withMsg(back, on ? "ホームページのお問い合わせのメールを、問い合わせ一覧に取り込むようにしました。" : "ホームページのお問い合わせのメールの取り込みをやめました (メールボックスにはこれまでどおり届きます)。"));
 }
 
 /* ------------------------------------------------------------------ */
@@ -368,7 +368,7 @@ export async function clearSeenSenders(formData: FormData) {
   redirect(withMsg(back, n ? `${n} 件を一覧から外しました。新しいメールが届くと、また並びます。` : "一覧から外す差出人はありませんでした。"));
 }
 
-/** 届いたメールを問合せ登録の確認待ちにする (AI が内容を読み取る。お客様・問い合わせの登録は担当者が確かめてから) */
+/** 届いたメールを問い合わせ一覧に入れる (AI が内容を読み取る。続けて登録の画面を開き、お客様・媒体などを入れる) */
 export async function receptionFromMail(formData: FormData) {
   const user = await requireActionUser();
   const back = safeReturn(str(formData, "returnTo"), CHECK_BACK);
@@ -384,9 +384,9 @@ export async function receptionFromMail(formData: FormData) {
   if (acc!.waiting) {
     await mutate((db) => {
       dropSeenSenders(db, [acc!.fromAddress ?? ""]);
-      addAudit(db, { userId: user.id, action: "update", entity: "settings", entityId: MAIL_SENDER_SEEN_ID, entityLabel: "メールの確認", summary: `届いたメールを問合せ登録にしました: ${acc!.fromAddress ?? ""}「${(m.subject ?? "").slice(0, 40)}」` });
+      addAudit(db, { userId: user.id, action: "update", entity: "settings", entityId: MAIL_SENDER_SEEN_ID, entityLabel: "メールの確認", summary: `届いたメールを問い合わせにしました: ${acc!.fromAddress ?? ""}「${(m.subject ?? "").slice(0, 40)}」` });
     });
   }
   revalidatePath("/", "layout");
-  redirect(withMsg(receptionHref(`doc_${id}`.slice(0, 80)), res === "duplicate" ? "このメールはすでに問合せ登録に入っています。" : "メールの内容を読み取りました。お客様とご用件を確かめて登録してください。"));
+  redirect(withMsg(receptionHref(`doc_${id}`.slice(0, 80)), res === "duplicate" ? "このメールはすでに問い合わせ一覧に入っています。" : "メールの内容を読み取り、問い合わせ一覧に入れました。お客様とご用件を確かめて「登録する」を押してください。"));
 }

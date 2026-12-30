@@ -56,7 +56,7 @@ export function InboundCard({ db, admin, base }: { db: Database; admin: boolean;
                 <LinkButton href="/notices/inbound/senders" size="sm" variant="secondary" className="ml-1">メールを表示する差出人</LinkButton>
               </p>
               <p className="mt-0.5 text-ink-2" data-testid="inbound-form-mail">
-                ホームページのお問い合わせの取り込み: <span className="font-medium">{formMailOn(set) ? "オン" : "オフ"}</span> (ホームページのお問い合わせのフォームから届くメールを、問合せ登録の確認待ちに入れます。AI が内容を読み取り、営業・広告は「営業」と表示します。登録は担当者が確かめてから。通知をオフにしていても動きます)
+                ホームページのお問い合わせの取り込み: <span className="font-medium">{formMailOn(set) ? "オン" : "オフ"}</span> (ホームページのお問い合わせのフォームから届くメールを、問い合わせ一覧に入れます。AI が内容を読み取り、営業・広告らしいものは「営業の可能性」と表示します。通知をオフにしていても動きます)
               </p>
               <p className="mt-0.5 text-ink-2" data-testid="inbound-quote-mail">
                 協力業者様の見積書の取り込み: <span className="font-medium">{quoteMailOn(set) ? "オン" : "オフ"}</span> (PDF・写真の添付があり、件名・本文・ファイル名・PDF に「見積」「内訳」のあるメールを、原価・粗利の計算の「届いた見積書」に取り込みます。通知をオフにしていても動き、ほかのメールは記録しません)

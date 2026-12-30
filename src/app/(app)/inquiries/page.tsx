@@ -12,7 +12,8 @@ import { isDateKey } from "@/lib/calendar";
 import { MEDIA_KEYS, MEDIA_LABEL, MEDIA_NONE, UNCLASSIFIED, isMediaKey } from "@/lib/media";
 import { filterInquiries, inquiryMediaMap } from "@/lib/ops-reports/promo-analysis";
 import { MediaTag } from "@/components/ops-reports/MediaFields";
-import { nextPendingReception, pendingReceptionCount, receptionHref } from "@/lib/reception";
+import { isPendingReception, receptionFieldsOf } from "@/lib/reception";
+import { unfinishedReception } from "@/lib/reception-inquiry";
 import { inquiryContact } from "@/lib/link-search";
 import { inquiryMapMark } from "@/lib/maps/list-marks";
 import { mapIndex } from "@/lib/maps/resolve";
@@ -108,8 +109,8 @@ export default async function InquiriesPage({ searchParams }: { searchParams: Pr
     return { id, number: first?.number ?? "", kind, others: m.inquiries.length - 1, quotes: m.quotes.length, orders: m.orders.length } as const;
   };
   const storeMap = new Map(db.stores.map((s) => [s.id, s]));
-  const pendingReceptions = pendingReceptionCount(db, user);
-  const firstPending = nextPendingReception(db, user);
+  // 登録の途中の問い合わせと、営業の電話・メールらしい問い合わせの目印 (AI の判定。登録か「一覧から外す」まで。どの経路も一覧に入れるため。お客様のご要望 2026-12-30)
+  const openReceptions = new Map(db.documents.filter((d) => isPendingReception(d) && d.linkedType === "inquiry").map((d) => [d.linkedId, receptionFieldsOf(d).callType]));
   const current = inquiriesListHref(sp, flowParam ? { flow: flowParam, status: "" } : undatedOnly ? { flow: "undated", status: "" } : status ? { status, flow: "" } : { flow: "", status: "" });
   const flowCount = (f: FlowState) => scoped.filter((i) => flowOf.get(i.id)?.state === f).length;
   const overdueCount = flowCount("overdue");
@@ -125,13 +126,6 @@ export default async function InquiriesPage({ searchParams }: { searchParams: Pr
       {leadOnly && (
         <div className="mb-4">
           <Note tone="accent">販促と媒体の分析と同じ数え方で、新しい案件の問い合わせだけを表示しています (既存の案件に追加した問い合わせ = 追加工事・クレームのご連絡などは除く)。<Link href="/inquiries" className="font-medium underline">すべての問い合わせを表示</Link></Note>
-        </div>
-      )}
-      {pendingReceptions > 0 && (
-        <div className="mb-4">
-          <Note tone="warn">
-            確認が必要な受付が {pendingReceptions} 件あります。登録漏れを防ぐため、問合せ登録の確認画面で確かめてください。<Link href={firstPending ? `${receptionHref(firstPending.id)}?need=1` : "/inquiries/reception"} className="font-medium underline">確認して登録する</Link>
-          </Note>
         </div>
       )}
       {(overdueCount > 0 || waitingCount > 0) && (
@@ -254,7 +248,7 @@ export default async function InquiriesPage({ searchParams }: { searchParams: Pr
                     return (
                       <div className="space-y-0.5">
                         <Link href={`/inquiries/${i.id}#actions`}><Badge tone={f.tone}>{f.label}</Badge></Link>
-                        {f.next && f.state !== "closed" && <div className="text-[11px] leading-snug text-ink-2">{f.next}</div>}
+                        {f.next && f.state !== "closed" && <div className="text-[11px] leading-snug text-ink-2">{openReceptions.has(i.id) && unfinishedReception(db, i) ? "開いて内容を確かめ、「登録する」を押す" : f.next}</div>}
                         {/* 自動の消し込み: つながっていない見積・受注で進んだ問い合わせ。どの記録で判定したかを開ける (「■3」) */}
                         {f.auto && (
                           <Link href={f.auto.href} className="block text-[11px] text-accent hover:underline" data-testid="inquiry-auto-link">
@@ -302,6 +296,7 @@ export default async function InquiriesPage({ searchParams }: { searchParams: Pr
                 <Td className="min-w-[10rem]">
                   <Link href={`/inquiries/${i.id}`} className="font-medium text-ink hover:text-accent">{i.summary}</Link>
                   <div className="text-[10px] text-ink-3">{CATEGORY_LABEL[i.category]}</div>
+                  {i.status === "new" && openReceptions.get(i.id) === "sales" && <Badge tone="neutral">営業の可能性</Badge>}
                   {(() => {
                     const k = caseOfRow(i);
                     if (!k) return null;

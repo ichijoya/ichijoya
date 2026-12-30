@@ -141,7 +141,7 @@ export interface InboundSettings {
    */
   financeMail?: boolean;
   /**
-   * 会社のメールに届いたホームページのお問い合わせのフォームのメールを、問合せ登録の確認待ちに取り込む (お客様のご質問 2026-12-10「■15」。
+   * 会社のメールに届いたホームページのお問い合わせのフォームのメールを、問い合わせ一覧に取り込む (お客様のご質問 2026-12-10「■15」。
    * src/lib/inbound/web-form.ts)。既定はオン (false で止める)。通知 (mailEnabled) がオフでも動く
    */
   formMail?: boolean;

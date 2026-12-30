@@ -2,7 +2,6 @@ import "server-only";
 import { createHash } from "node:crypto";
 import { getDb } from "@/lib/db/store";
 import { notificationsFor, type NotificationSummary } from "@/lib/db/queries";
-import { pendingReceptionCount } from "@/lib/reception";
 import { canApproveSignup, canManageMailSenders, isLeaveApprover } from "@/lib/auth/permissions";
 import { mailsToCheck } from "@/lib/inbound/senders";
 import { managerDecidedHr } from "@/lib/hr/approval-notice";
@@ -26,7 +25,7 @@ export function liveSignature(user: User, summary?: NotificationSummary): { sig:
   const decided = managerDecidedHr(db, user, new Date()).map((d) => d.key);
   const parts = [
     n.pendingApprovals.map((a) => a.id).sort().join(","),
-    String(n.newInquiries + pendingReceptionCount(db, user)),
+    String(n.newInquiries),
     n.mentions.map((m) => `${m.threadId}@${m.at}`).join(","),
     String(n.taskCount),
     leave.sort().join(","),

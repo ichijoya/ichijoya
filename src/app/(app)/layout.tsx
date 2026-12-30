@@ -36,7 +36,6 @@ import { docDraftAttention } from "@/lib/doc-drafts";
 import { casePostAttention } from "@/lib/case-posts";
 import { costAlerts, costRequestLabel } from "@/lib/mgmt/cost-requests";
 import { canEditMgmt } from "@/lib/mgmt/access";
-import { nextPendingReception, pendingReceptionIds, receptionHref } from "@/lib/reception";
 import { seenKey } from "@/lib/notify-seen";
 import { faxAttention } from "@/lib/fax/attention";
 import { attendanceTodo } from "@/lib/hr/attendance-auto";
@@ -81,7 +80,6 @@ export default async function AppLayout({ children }: { children: ReactNode }) {
   const approvalKeys = n.pendingApprovals.map((a) => seenKey("apv", a.id));
   const inquiryKeys = n.newInquiryIds.map((id) => seenKey("inq", id));
   const materialKeys = canViewMaterialOrders(user) ? unorderedMaterialKeys(canSeeAllStores(user) ? "all" : user.storeId) : [];
-  const receptionKeys = pendingReceptionIds(getDb(), user).map((id) => seenKey("rcp", id));
   const invoiceKeys = n.overdueInvoiceIds.map((id) => seenKey("inv", id));
   const conflictKeys = [...new Set(n.conflictPairs)].map((pair) => seenKey("cf", pair));
   // 休暇・打刻修正・休日出勤の申請 (承認する人だけ: 店舗スタッフの申請は所属店舗の店長、店長本人・本部・店長のいない店舗の申請は管理者。
@@ -120,7 +118,7 @@ export default async function AppLayout({ children }: { children: ReactNode }) {
   const nav: NavItem[] = [
     { href: "/", label: "ダッシュボード", short: "ホーム", icon: "dashboard" },
     { href: "/customers", label: "顧客", icon: "customers", group: "営業・施工" },
-    { href: "/inquiries", label: "問い合わせ", icon: "inquiries", group: "営業・施工", badge: inquiryKeys.length + receptionKeys.length || undefined, seenKeys: [...inquiryKeys, ...receptionKeys] },
+    { href: "/inquiries", label: "問い合わせ", icon: "inquiries", group: "営業・施工", badge: inquiryKeys.length || undefined, seenKeys: inquiryKeys },
     { href: "/quotes", label: "見積", icon: "quotes", group: "営業・施工" },
     { href: "/orders", label: "受注・施工", icon: "orders", group: "営業・施工" },
     { href: "/cases", label: "案件の進捗 (問い合わせ〜入金・全処理完了)", short: "案件進捗", icon: "cases", group: "営業・施工" },
@@ -246,10 +244,6 @@ export default async function AppLayout({ children }: { children: ReactNode }) {
   }
   if (n.newInquiries > 0) {
     notifications.push({ kind: "inquiry", title: `未対応の問い合わせ ${n.newInquiries} 件`, detail: "担当者の割当と初回対応をお願いします", href: "/inquiries?status=new", keys: inquiryKeys });
-  }
-  if (receptionKeys.length > 0) {
-    const first = nextPendingReception(getDb(), user);
-    notifications.push({ kind: "inquiry", title: `確認が必要な受付 ${receptionKeys.length} 件`, detail: "問合せ登録の確認画面で、問い合わせとして登録するか、記録せずに閉じてください", href: first ? `${receptionHref(first.id)}?need=1` : "/inquiries/reception", keys: receptionKeys });
   }
   if (n.overdueInvoices > 0) {
     notifications.push({ kind: "overdue", title: `支払期日超過の請求 ${n.overdueInvoices} 件`, detail: "入金確認・督促が必要です", href: "/invoices?status=overdue", keys: invoiceKeys });

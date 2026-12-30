@@ -6,189 +6,111 @@ import { getDb } from "@/lib/db/store";
 import { canAccessStore, canEditCaseStore, canSeeAllStores } from "@/lib/auth/permissions";
 import { userName } from "@/lib/db/queries";
 import { attachmentsOf, toView } from "@/lib/attachments";
-import { registerReception, rereadReception } from "@/lib/actions/reception";
+import { lookupReception, registerReception, rereadReception } from "@/lib/actions/reception";
 import { fmtDateTime } from "@/lib/format";
 import { CHANNEL_LABEL } from "@/lib/constants";
 import { isMediaKey, mapMediaText, readMediaRules } from "@/lib/media";
 import type { MediaKey } from "@/lib/db/types";
-import {
-  RECEPTION_ACTION_LABEL,
-  RECEPTION_SOURCE_LABEL,
-  RECEPTION_TYPE_LABEL,
-  RECEPTION_TYPE_TONE,
-  caseKey,
-  customerCases,
-  isPendingReception,
-  matchReception,
-  receptionFieldsOf,
-  receptionMetaOf,
-  receptionTitle,
-  type CaseCandidate,
-} from "@/lib/reception";
+import { RECEPTION_ACTION_LABEL, RECEPTION_SOURCE_LABEL, isPendingReception, receptionFieldsOf, receptionMetaOf, receptionTitle } from "@/lib/reception";
+import { inquiryOfReception, unfinishedReception } from "@/lib/reception-inquiry";
+import { receptionLookup } from "@/lib/reception-lookup";
 import { providerLabel } from "@/lib/reception-docs";
-import { userCanCreateCustomer } from "@/lib/ops-settings";
-import { ReceptionReview, type ChosenCustomer, type ReviewCase, type ReviewCustomer } from "@/components/reception/ReceptionReview";
-import { ReceptionNeedAlert } from "@/components/reception/ReceptionNeedAlert";
+import { seenKey } from "@/lib/notify-seen";
+import { MarkSeen } from "@/components/layout/MarkSeen";
+import { ReceptionReview } from "@/components/reception/ReceptionReview";
 import { MemoPhoto } from "@/components/reception/MemoPhoto";
 import { areaStoreOf } from "@/lib/store-area";
-import { buildCaseMap } from "@/lib/case-group";
-import { caseMedia, caseOptionsForCustomer, caseOwnerId, initialCaseChoice } from "@/lib/case-choice";
-import { toDateKey } from "@/lib/format";
 import { isCommonStaff } from "@/lib/staff-choices";
-import { receptionNewCustomerChecks } from "@/lib/reception-dup";
-import { addressRefine } from "@/lib/address-refine";
-import { basicsDiffRows } from "@/lib/reception-customer-sync";
-import { isPlaceholderCustomer } from "@/lib/placeholder-match";
-import { Badge, Card, CardHeader, Dl, Flash, Note, PageHeader } from "@/components/ui";
-import { activePersons, personOfPhone, personOption, phoneDigits } from "@/lib/customer-contacts";
-import { companyHit } from "@/lib/company-name";
+import { Card, CardHeader, Dl, Flash, Note, PageHeader } from "@/components/ui";
 
-const KIND_LABEL: Record<CaseCandidate["type"], string> = { inquiry: "問い合わせ", quote: "見積", order: "受注" };
+export const maxDuration = 60;
 
-export default async function ReceptionDetailPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<{ msg?: string; err?: string; caseId?: string; need?: string }> }) {
+/**
+ * 問合せ登録の画面 (読み取ったあと。お客様のご要望 2026-12-30): 読み取った内容はもう問い合わせ一覧に入っている (未対応)。
+ * ここで確かめて「登録する」を押すと、同じ問い合わせにお客様・媒体・担当店舗などが入る。
+ * ほかの画面で対応を進めた問い合わせは、ふつうの問い合わせの画面へ
+ */
+export default async function ReceptionDetailPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<{ msg?: string; err?: string; caseId?: string }> }) {
   const { id } = await params;
   const sp = await searchParams;
   const user = await requireUser();
   const db = getDb();
   const doc = db.documents.find((d) => d.id === id && d.kind === "reception");
   if (!doc) notFound();
-  if (!canAccessStore(user, doc.storeId)) redirect("/inquiries/reception?err=" + encodeURIComponent("この受付を閲覧する権限がありません。"));
+  const draft = inquiryOfReception(db, doc);
+  // 問い合わせは全社員がすべての店舗で登録・対応できる (permissions.ts の canEditCaseStore)
+  if (!canAccessStore(user, doc.storeId) && !canEditCaseStore(user, draft?.storeId ?? doc.storeId)) redirect("/inquiries?err=" + encodeURIComponent("この受付を閲覧する権限がありません。"));
+  const pending = isPendingReception(doc);
+  if (pending && draft && unfinishedReception(db, draft)?.id !== doc.id) {
+    const q = new URLSearchParams(Object.entries({ msg: sp.msg, err: sp.err }).filter((x): x is [string, string] => Boolean(x[1]))).toString();
+    redirect(`/inquiries/${draft.id}${q ? `?${q}` : ""}`);
+  }
   const f = receptionFieldsOf(doc);
   const meta = receptionMetaOf(doc);
   const ex = (doc.extracted ?? {}) as Record<string, unknown>;
-  const pending = isPendingReception(doc);
-  const photo = attachmentsOf(db, "document", doc.id)[0];
+  // 元のメモの写真は、取り込んだときに問い合わせの資料・写真になる (取り込んだ写真を先に。LINE は届いた写真をすべて)
+  const files = [...attachmentsOf(db, "document", doc.id), ...(pending && draft ? attachmentsOf(db, "inquiry", draft.id) : [])].sort((a, b) => Number(b.storageKey.startsWith("document/")) - Number(a.storageKey.startsWith("document/")) || a.uploadedAt.localeCompare(b.uploadedAt));
+  const photo = files[0];
+  const more = files.slice(1);
   const aiWarnings = Array.isArray(ex._warnings) ? (ex._warnings as string[]) : [];
   const allStores = canSeeAllStores(user);
   const storeName = (sid: string) => db.stores.find((s) => s.id === sid)?.shortName ?? db.stores.find((s) => s.id === sid)?.name ?? sid;
+  const memoPhoto = photo?.kind === "photo" ? { src: `/api/attachments/${photo.id}`, fullSrc: `/api/attachments/${photo.id}`, attachment: { id: photo.id, rev: toView(db, user, photo).rev, canRotate: toView(db, user, photo).canRotate } } : undefined;
 
   let review: ReactNode = null;
-  let chosen: ChosenCustomer | undefined;
-  let caseOptions: ReturnType<typeof caseOptionsForCustomer> | undefined;
-  let matchWarnings: string[] = [];
   if (pending) {
-    const m = matchReception(db, user, f);
-    matchWarnings = m.warnings;
-    const custLabel = (c: { name: string; code: string; storeId: string; address: string; area?: string }) => `${c.name} (${c.code} · ${storeName(c.storeId)})${c.address ? ` ${c.address.slice(0, 28)}` : c.area ? ` 地区 ${c.area}` : ""}`;
-    // 顧客の画面から取り込んだ受付: お客様が決まっている → 問い合わせとして登録・そのお客様を選んだ状態で開く (お客様のご要望 2026-11-24「■6」)
-    const preset = meta.customerId ? db.customers.find((c) => c.id === meta.customerId) : undefined;
-    // AI が案件の連絡と判定して選んだ案件 (番号の一致・進行中の案件。お客様を決めたあとの「② 案件」の提案に使う)
-    const aiCaseKey = m.suggestion.action === "case" ? m.suggestion.caseKey : undefined;
-    if (preset) {
-      m.suggestion = { action: "inquiry", customerId: preset.id, reason: `お客様は ${preset.name} 様に決まっています。読み取った内容を確かめて「問い合わせとして登録」してください` };
-      m.customers = m.customers.filter((c) => c.customer.id !== preset.id);
-    }
-    // 候補のカードにお名前・住所・電話を出す (正しいお客様かその場で確かめる。お客様のご要望 2026-11-24)
-    const view = (c: (typeof db.customers)[number]) => ({
-      name: c.name,
-      address: c.address || (c.area ? `地区 ${c.area}` : ""),
-      phone: [c.phone, ...(c.contacts ?? []).map((x) => x.phone)].filter(Boolean).slice(0, 2).join(" / "),
-      code: c.code,
-      storeName: storeName(c.storeId),
-    });
-    const customers: ReviewCustomer[] = m.customers.map((c) => ({ id: c.customer.id, label: custLabel(c.customer), level: c.level, reason: c.reason, ...view(c.customer), ...(c.placeholder ? { placeholder: true } : {}) }));
-    // 「新規顧客として登録」で確認が要るお客様 (サーバーの確かめと同じ決め方)。上の候補にないものも出し、チェックボックスを必ず出す (お客様のご連絡 2026-11-30「■1」)
-    const checks = preset ? { matches: [], sheet: [] } : receptionNewCustomerChecks(db, user, f);
-    for (const x of checks.matches) {
-      const c = db.customers.find((y) => y.id === x.id);
-      if (c && !customers.some((y) => y.id === c.id)) customers.push({ id: c.id, label: custLabel(c), level: "check", reason: x.reasons.join("・"), ...view(c) });
-    }
-    for (const x of checks.sheet) if (!customers.some((y) => y.id === x.customer.id)) customers.push({ id: x.customer.id, label: custLabel(x.customer), level: "name", reason: x.reason, ...view(x.customer), placeholder: true });
-    const confirmRequired = checks.matches.length > 0 || checks.sheet.length > 0;
-    // 紐付けたお客様・この画面で登録した新規顧客 (選んだあとは選び直さない。お客様のご要望 2026-11-25「問い合わせ登録時の顧客登録・紐付け」)
-    // 紐付けたお客様の登録の住所とメモの住所 (お客様のご要望 2026-12-04「■6」): 違えば「登録の住所を更新する」を出す
-    const refine = preset && ex._customerCreated !== preset.id && !isPlaceholderCustomer(preset) && canEditCaseStore(user, preset.storeId) ? addressRefine(preset.address, f.address) : undefined;
-    // 紐付けた既存のお客様の登録と違うお名前・フリガナ (お客様のご要望 2026-12-07「■5」): チェックした項目を顧客情報にも反映する
-    const aiRead = ex._ai && typeof ex._ai === "object" ? (ex._ai as Partial<Pick<typeof f, "customerName" | "companyName" | "kana">>) : undefined;
-    const basicsRows = preset && ex._customerCreated !== preset.id && !isPlaceholderCustomer(preset) && canEditCaseStore(user, preset.storeId) ? basicsDiffRows(preset, f, aiRead) : [];
-    chosen = preset ? { id: preset.id, ...view(preset), created: ex._customerCreated === preset.id, fromCustomer: !ex._customerCreated && ex._fromCustomer === true, ...(refine ? { addressUpdate: { kind: refine, memo: f.address } } : {}), ...(basicsRows.length ? { basicsUpdate: basicsRows } : {}) } : undefined;
-    // 先方の担当者 (法人・施設): 前に選んだ人 → メモの電話番号の人 → メモのお名前の人
-    const key = (t?: string) => (t ?? "").normalize("NFKC").replace(/[\s　]+|様$/g, "");
-    const byName = preset ? activePersons(preset).filter((p) => key(p.name) && key(f.customerName) && (key(p.name) === key(f.customerName) || key(p.name).startsWith(key(f.customerName)))) : [];
-    const hit = preset ? (activePersons(preset).find((p) => p.id === meta.reg.personId) ?? personOfPhone(preset, [f.phone, f.otherPhone]) ?? (byName.length === 1 ? byName[0] : undefined)) : undefined;
-    const person = preset?.type === "corporate" ? { choices: activePersons(preset).map((p) => ({ id: p.id, label: personOption(p) })), defaultId: hit?.id ?? "", newDefaults: { name: f.customerName && !companyHit(f.customerName, preset) ? f.customerName : "", phone: [f.phone, f.otherPhone].find((p) => /^0[789]0/.test(phoneDigits(p))) ?? "", email: f.email ?? "" } } : undefined;
-    // 案件: 住所・電話で一致したお客様の案件 + お名前で一致したお客様の案件 (選んだときに出す)
-    const list: CaseCandidate[] = [...m.cases];
-    // 案件に問い合わせを追加できるのは、その案件を変更できる人 (canEditCaseStore = 全社員がすべての店舗の案件。お客様の決定 2026-12-01)
-    if (preset) for (const k of customerCases(db, preset.id)) if (!list.some((x) => caseKey(x) === caseKey(k)) && canEditCaseStore(user, k.storeId)) list.unshift(k);
-    for (const c of m.customers.filter((x) => x.level === "name").slice(0, 3)) for (const k of customerCases(db, c.customer.id)) if (!list.some((x) => caseKey(x) === caseKey(k)) && canEditCaseStore(user, k.storeId)) list.push(k);
-    const custName = (cid?: string) => (cid ? db.customers.find((c) => c.id === cid)?.name : undefined);
-    const storeOf = (sid: string) => db.stores.find((s) => s.id === sid);
-    const caseMap = buildCaseMap(db);
-    const cases: ReviewCase[] = list.slice(0, 20).map((c) => {
-      // 案件の店舗・媒体 (担当店舗・媒体の初期値。案件 = src/lib/case-group.ts)
-      const members = caseMap.members(caseMap.caseOf(c.id) ?? c.id);
-      const media = members ? caseMedia(members) : undefined;
-      return { key: caseKey(c), number: c.number, kindLabel: KIND_LABEL[c.type], title: c.title, statusLabel: c.statusLabel, date: c.date, href: c.href, open: c.open, reason: c.reason, customerId: c.customerId, customerName: custName(c.customerId), ownerId: (members ? caseOwnerId(db, members) : undefined) ?? c.ownerId, storeId: c.storeId, storeName: storeName(c.storeId), ...(media ? { media } : {}) };
-    });
-    const matchedSuppliers = new Set(m.suppliers.map((s) => s.id));
-    const suppliers = [...m.suppliers, ...db.suppliers.filter((s) => !matchedSuppliers.has(s.id))].slice(0, 400).map((s) => ({ id: s.id, name: s.name, matched: matchedSuppliers.has(s.id) }));
-    // 紐付けたお客様の案件 (新規案件か、既存の案件に問い合わせを追加か。お客様のご要望 2026-11-26「■5」。src/lib/case-choice.ts)
-    const today = toDateKey(new Date());
-    // 予定表 (スプレッドシート) から移行した、同じお客様らしい仮のお客様の案件も出す (選ぶとこのお客様の案件にする。お客様のご連絡 2026-11-27)
-    caseOptions = preset ? caseOptionsForCustomer(db, user, preset.id, today, { map: caseMap, placeholders: true }) : undefined;
-    // 初めに選んでおく案件: 前に選んだ案件 → URL の caseId (案件の画面から) → AI が番号・内容で選んだ案件 → 進行中が 1 件だけならその案件 → 新規案件
-    const hinted = aiCaseKey ? caseMap.caseOf(aiCaseKey.split(":")[1]) : undefined;
-    const urlCase = sp.caseId ? caseMap.caseOf(sp.caseId) : undefined;
-    const choice = caseOptions ? initialCaseChoice(caseOptions, meta.reg.caseId ?? urlCase ?? hinted) : "new";
-    const suggestedCaseId = caseOptions ? initialCaseChoice(caseOptions, hinted) : undefined;
-    // 担当店舗 (確認の画面で 1 回だけ選ぶ。お客様のご要望 2026-11-26「■2」): 前に手で選んだ店舗 > 案件の店舗 (案件に追加するとき) > 住所 (施工現場 → 読み取った住所 → お客様の住所) の担当エリア > お客様の店舗 > 受付の店舗
-    const suggested = preset ?? m.customers.find((c) => c.customer.id === m.suggestion.customerId)?.customer;
+    // お客様: 前に選んだお客様 → 顧客・案件の画面から開いたお客様 → 1 人だけに一致したお客様 (画面でも同じ決め方)
+    const before = meta.reg.pick ?? meta.customerId;
+    const preset = before === "new" || db.customers.some((c) => c.id === before) ? before : undefined;
+    let initial = receptionLookup(db, user, doc, f, { pickedId: preset, caseId: sp.caseId });
+    if (!preset && initial.sureId) initial = receptionLookup(db, user, doc, f, { pickedId: initial.sureId, caseId: sp.caseId });
+    const picked = initial.picked;
+    const initialPick = preset === "new" || (preset && picked) ? preset : undefined;
+    // 担当店舗: 前に手で選んだ店舗 > 案件の店舗 (案件に追加するとき) > 住所 (施工現場 → 読み取った住所 → お客様の住所) の担当エリア > お客様の店舗 > 受け付けた店舗
     const initialAddress = f.siteAddress || f.address;
-    const area = areaStoreOf(db, initialAddress || suggested?.address) ?? null;
-    const custStore = suggested && (allStores || canEditCaseStore(user, suggested.storeId)) ? suggested.storeId : undefined;
-    // LINE の受付は本部のままにせず、担当店舗を選ばせる (お客様のご要望 2026-12-23「■4」)
-    const rawFallback = custStore ?? doc.storeId;
-    const fallbackStoreId = meta.source === "line" && rawFallback === "hq" ? (area?.storeId && area.storeId !== "hq" ? area.storeId : "") : rawFallback;
+    const area = areaStoreOf(db, initialAddress || picked?.customer.rawAddress) ?? null;
+    const rawFallback = picked?.customer.storeId ?? doc.storeId;
+    // LINE は本部のままにせず、担当店舗を選んでもらう (お客様のご要望 2026-12-23「■4」)
+    const line = meta.source === "line";
+    const fallbackStoreId = line && rawFallback === "hq" ? (area?.storeId && area.storeId !== "hq" ? area.storeId : "") : rawFallback;
     const target = area?.storeId ?? fallbackStoreId;
-    const caseStores = [...(caseOptions?.open ?? []), ...(caseOptions?.past ?? [])].filter((c) => c.canAdd).map((c) => c.storeId);
-    const storeChoices = [...new Set([user.storeId, doc.storeId, fallbackStoreId].filter(Boolean))];
-    const picked = meta.reg.storeManual && meta.reg.storeId && db.stores.some((s) => s.id === meta.reg.storeId) ? meta.reg.storeId : undefined;
+    const chosenStore = meta.reg.storeManual && meta.reg.storeId && db.stores.some((s) => s.id === meta.reg.storeId) ? meta.reg.storeId : undefined;
     // 担当者の選択肢: 自店舗・担当店舗・案件の店舗の社員 + 本部の社員 (全店舗共通。お客様のご要望 2026-11-24「④」)
-    const near = new Set([user.storeId, target, ...caseStores, ...(picked ? [picked] : [])]);
-    // 店舗の店長 (住所の担当エリアがほかの店舗のとき、その店舗の店長を担当者の初期値にする)
+    const caseStores = [...(picked?.cases.open ?? []), ...(picked?.cases.past ?? [])].filter((c) => c.canAdd).map((c) => c.storeId);
+    const near = new Set([user.storeId, target, ...caseStores, ...(chosenStore ? [chosenStore] : [])]);
     const managers = Object.fromEntries(db.stores.filter((s) => s.managerUserId && db.users.some((u) => u.id === s.managerUserId && u.active)).map((s) => [s.id, s.managerUserId!]));
     const managerIds = new Set(Object.values(managers));
     const users = db.users
       .filter((u) => u.active && (allStores || near.has(u.storeId) || managerIds.has(u.id) || u.role === "admin" || u.role === "hq_staff" || isCommonStaff(db, u)))
       .map((u) => ({ id: u.id, label: `${u.name} (${storeName(u.storeId)}${u.title ? `・${u.title}` : ""})` }));
-    // 担当者の初期値: 前に選んだ人 → 自分の店舗の受付は自分。本部などがほかの店舗の受付を登録するときは、その店舗の店長 (案件に追加するときは案件の担当)
-    const manager = storeOf(target)?.managerUserId;
-    const defaultAssigneeId = target !== user.storeId && manager && db.users.some((u) => u.id === manager && u.active) ? manager : user.id;
-    const assigneeChosen = meta.reg.assigneeId && users.some((u) => u.id === meta.reg.assigneeId) ? meta.reg.assigneeId : undefined;
-    const mapped = mapMediaText(readMediaRules(db).rules, f.mediaText);
+    // 担当者の初期値: 自分の店舗の問い合わせは自分。ほかの店舗の問い合わせは、その店舗の店長 (案件に追加するときは案件の担当)
+    const manager = target ? managers[target] : undefined;
     const byChannel: Partial<Record<string, MediaKey>> = { referral: "referral", event: "event" };
-    const mediaDefault = mapped ?? (isMediaKey(byChannel[meta.channel]) ? byChannel[meta.channel] : undefined);
+    const matched = new Set(initial.supplierIds);
     review = (
       <ReceptionReview
         key={`${doc.id}_${String(ex._readAt ?? "")}_${String((ex._edited as { at?: string } | undefined)?.at ?? "")}`}
         action={registerReception}
+        lookupAction={lookupReception}
         id={doc.id}
         fields={f}
         channel={meta.channel}
-        suggestion={m.suggestion}
-        customers={customers}
-        confirmRequired={confirmRequired}
-        cases={cases}
-        suppliers={suppliers}
+        initial={initial}
+        initialPick={initialPick}
+        caseId={sp.caseId}
+        suppliers={[...db.suppliers.filter((s) => matched.has(s.id)), ...db.suppliers.filter((s) => !matched.has(s.id))].slice(0, 400).map((s) => ({ id: s.id, name: s.name }))}
         users={users}
-        stores={(meta.source === "line" ? db.stores.filter((s) => s.kind !== "hq") : db.stores).map((s) => ({ id: s.id, name: s.name }))}
-        canChooseStore={meta.source === "line" || allStores || db.stores.every((s) => canEditCaseStore(user, s.id))}
-        store={{ fallbackStoreId, choices: storeChoices, initialAddress, initialArea: area, fallbackAddress: suggested?.address ?? "", pickedStoreId: picked }}
+        stores={(line ? db.stores.filter((s) => s.kind !== "hq") : db.stores).map((s) => ({ id: s.id, name: s.name }))}
+        canChooseStore={line || allStores || db.stores.every((s) => canEditCaseStore(user, s.id))}
+        store={{ fallbackStoreId, choices: [...new Set([user.storeId, doc.storeId, fallbackStoreId].filter(Boolean))], initialAddress, initialArea: area, pickedStoreId: chosenStore }}
         currentUserId={user.id}
         userStoreId={user.storeId}
         managers={managers}
-        defaultAssigneeId={defaultAssigneeId}
-        assigneeChosen={assigneeChosen}
-        mediaDefault={mediaDefault}
+        defaultAssigneeId={target !== user.storeId && manager ? manager : user.id}
+        assigneeChosen={meta.reg.assigneeId && users.some((u) => u.id === meta.reg.assigneeId) ? meta.reg.assigneeId : undefined}
+        mediaDefault={mapMediaText(readMediaRules(db).rules, f.mediaText) ?? (isMediaKey(byChannel[meta.channel]) ? byChannel[meta.channel] : undefined)}
         mediaChosen={meta.reg.media}
-        canCreateCustomer={userCanCreateCustomer(db, user)}
-        photo={photo?.kind === "photo" ? { src: `/api/attachments/${photo.id}`, fullSrc: `/api/attachments/${photo.id}`, attachment: { id: photo.id, rev: toView(db, user, photo).rev, canRotate: toView(db, user, photo).canRotate } } : undefined}
-        chosen={chosen}
-        caseOptions={caseOptions}
-        caseChoice={choice}
-        person={person}
-        suggestedCaseId={suggestedCaseId}
+        photo={memoPhoto}
         handoffDefault={meta.reg.handoff ?? true}
       />
     );
@@ -196,47 +118,38 @@ export default async function ReceptionDetailPage({ params, searchParams }: { pa
 
   const raw = meta.text || f.memoText;
   const call = meta.call;
-  const t = f.callType || undefined;
 
   return (
     <div className="max-w-6xl">
       <Flash msg={sp.msg} err={sp.err} />
-      {pending && <ReceptionNeedAlert title={receptionTitle(f)} />}
-      {pending && (
-        <div className="mb-4" role="alert">
-          <Note tone="warn">確認が必要な受付です。内容を確かめて、問い合わせとして登録するか、記録せずに閉じてください。登録漏れを防ぐため、終わるまで次の確認へ進みます。</Note>
-        </div>
-      )}
-      {pending && meta.source === "line" && (
-        <div className="mb-4">
-          <Note tone="warn">LINE から届いた内容です。担当店舗を選んでから登録してください。同じお客様からの続きのメッセージは、この受付にまとめています。</Note>
-        </div>
-      )}
-      {pending && matchWarnings.some((w) => /完了|施工/.test(w)) === false && (chosen?.id || meta.customerId) && db.orders.some((o) => o.customerId === (chosen?.id || meta.customerId) && ["completed", "invoiced", "paid"].includes(o.status)) && (
-        <div className="mb-4">
-          <Note tone="warn">このお客様には完了した工事があります。同じ件の連絡なら既存の案件に追加し、新しいご依頼でなければ二重に登録しないでください。残っている完了済みの問い合わせはそのままにします。</Note>
-        </div>
-      )}
+      {pending && draft && <MarkSeen userId={user.id} keys={[seenKey("inq", draft.id)]} />}
       <PageHeader
-        title={receptionTitle(f) || "受付"}
-        back={{ href: "/inquiries/reception", label: "受付の一覧" }}
-        badge={t ? <Badge tone={RECEPTION_TYPE_TONE[t]}>{RECEPTION_TYPE_LABEL[t]}</Badge> : undefined}
-        description={`${RECEPTION_SOURCE_LABEL[meta.source]} · ${CHANNEL_LABEL[meta.channel] ?? meta.channel} · ${fmtDateTime(call?.startedAt ?? doc.uploadedAt)} · 取り込み: ${userName(doc.uploadedBy)} · 読み取り: ${providerLabel(ex._provider)}${ex._model ? ` (${String(ex._model)})` : ""}`}
+        title={pending ? "問合せ登録" : receptionTitle(f) || "受付"}
+        back={{ href: "/inquiries", label: "問い合わせ一覧" }}
+        description={`${draft ? `${draft.number} · ` : ""}${RECEPTION_SOURCE_LABEL[meta.source]} · ${fmtDateTime(call?.startedAt ?? doc.uploadedAt)} · 受け付け: ${userName(doc.uploadedBy)}`}
       />
       <div className="grid grid-cols-1 gap-5 @4xl:grid-cols-[minmax(0,22rem)_minmax(0,1fr)]">
-        {/* スマートフォンでは確認・登録 (お客様の紐付け) を先に、元のメモを後に */}
-        {/* 広い画面では元のメモを欄の横に固定して、見比べながら直す (お客様のご要望 2026-11-25「⑧」) */}
+        {/* スマートフォンでは登録の欄を先に、元のメモを後に。広い画面では元のメモを欄の横に固定して、見比べながら直す (お客様のご要望 2026-11-25「⑧」) */}
         <div className="order-2 space-y-4 @4xl:sticky @4xl:top-4 @4xl:order-1 @4xl:self-start">
           <Card>
-            <CardHeader title={meta.source === "photo" ? "元のメモ" : meta.source === "audio" || meta.source === "phone_api" ? "通話の文字起こし" : meta.source === "mail" ? (meta.channel === "email" ? "届いたメール" : "届いたメール (ホームページのお問い合わせ)") : "入力した内容"} />
+            <CardHeader title={meta.source === "photo" ? "元のメモ" : meta.source === "audio" || meta.source === "phone_api" ? "通話の文字起こし" : meta.source === "line" ? "LINE のメッセージ" : meta.source === "mail" ? (meta.channel === "email" ? "届いたメール" : "届いたメール (ホームページのお問い合わせ)") : "入力した内容"} />
             {photo &&
-              (photo.kind === "photo" ? (
+              (memoPhoto ? (
                 <div className="mb-3">
-                  <MemoPhoto src={`/api/attachments/${photo.id}`} fullSrc={`/api/attachments/${photo.id}`} attachment={{ id: photo.id, rev: toView(db, user, photo).rev, canRotate: toView(db, user, photo).canRotate }} />
+                  <MemoPhoto src={memoPhoto.src} fullSrc={memoPhoto.fullSrc} attachment={memoPhoto.attachment} />
                 </div>
               ) : (
                 <a href={`/api/attachments/${photo.id}`} target="_blank" rel="noopener" className="mb-3 flex h-20 items-center justify-center rounded-lg border border-line bg-subtle text-sm text-accent hover:underline">元のメモ (PDF) を開く</a>
               ))}
+            {more.length > 0 && (
+              <ul className="mb-3 space-y-1 text-xs" data-testid="reception-more-files">
+                {more.map((a) => (
+                  <li key={a.id}>
+                    <a href={`/api/attachments/${a.id}`} target="_blank" rel="noopener" className="text-accent hover:underline">{a.fileName}</a>
+                  </li>
+                ))}
+              </ul>
+            )}
             {!photo && meta.source === "photo" && <p className="mb-3 text-xs text-ink-3">{doc.status === "confirmed" ? "元の写真は登録先の「資料・写真」にあります。" : "元の写真は保存されていません。"}</p>}
             {raw ? <pre className="max-h-[28rem] overflow-auto whitespace-pre-wrap rounded-lg bg-subtle px-3 py-2 text-xs leading-relaxed text-ink-2">{raw}</pre> : <p className="text-xs text-ink-3">(文字はありません)</p>}
             {call && (
@@ -261,18 +174,18 @@ export default async function ReceptionDetailPage({ params, searchParams }: { pa
               <button type="submit" className="w-full rounded-lg border border-line bg-panel px-3 py-2 text-xs text-ink-2 hover:bg-subtle">もう一度 AI で読み取る (直した内容は消えます)</button>
             </form>
           )}
+          {pending && <p className="text-[11px] text-ink-3">読み取り: {providerLabel(ex._provider)}{ex._model ? ` (${String(ex._model)})` : ""}</p>}
         </div>
         <Card className="order-1 min-w-0 @4xl:order-2">
           {pending ? (
             <>
-              <CardHeader title="内容を確かめて登録する" description="AI の読み取り・判定は提案です。違っていれば直してから登録してください" />
-              {f.callTypeReason && <p className="mb-3 text-xs text-ink-2">判定の理由: {f.callTypeReason}</p>}
-              {doc.status === "failed" && <Note tone="warn">AI で読み取れませんでした: {String(ex._error ?? "原因不明")} — 下の欄に入力して登録できます。</Note>}
-              {(aiWarnings.length > 0 || matchWarnings.length > 0) && doc.status !== "failed" && (
+              <CardHeader title="内容を確かめて「登録する」を押してください" description={`入口: ${CHANNEL_LABEL[meta.channel] ?? meta.channel}。違うところは直せます。足りない項目があれば、押したときにお知らせします`} />
+              {doc.status === "failed" && <div className="mb-4"><Note tone="warn">写真を読み取れませんでした。写真を見ながら、下の欄に入力して登録してください。</Note></div>}
+              {aiWarnings.length > 0 && doc.status !== "failed" && (
                 <div className="mb-4">
                   <Note tone="warn">
-                    {[...matchWarnings, ...aiWarnings].map((w, i) => (
-                      <div key={i}>⚠ {w}</div>
+                    {aiWarnings.map((w, i) => (
+                      <div key={i}>{w}</div>
                     ))}
                   </Note>
                 </div>

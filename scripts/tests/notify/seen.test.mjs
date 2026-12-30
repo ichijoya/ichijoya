@@ -162,7 +162,6 @@ const store = await imp("lib/db/store.ts");
 await store.syncDb();
 const db = () => store.getDb();
 const { notificationsFor } = await imp("lib/db/queries.ts");
-const { pendingReceptionCount, pendingReceptionIds } = await imp("lib/reception.ts");
 const users = db().users.filter((u) => u.active);
 let checked = 0;
 for (const role of ["admin", "store_manager", "store_staff"]) {
@@ -174,7 +173,6 @@ for (const role of ["admin", "store_manager", "store_staff"]) {
   eq(n.conflictPairs.length, n.myConflicts, `${role}: 重複の組の数 = 件数 (${n.myConflicts})`);
   ok(n.conflictPairs.every((p) => /^[^+]+\+[^+]+$/.test(p)), `${role}: 重複の組は「予定 ID + 予定 ID」`);
   ok(n.assignedEvents.every((e) => typeof e.stamp === "string"), `${role}: 担当になった予定に変更日時の印`);
-  eq(pendingReceptionIds(db(), u).length, pendingReceptionCount(db(), u), `${role}: 確認待ちの受付の ID の数 = 件数`);
   ok(new Set(n.overdueInvoiceIds).size === n.overdueInvoiceIds.length && new Set(n.newInquiryIds).size === n.newInquiryIds.length, `${role}: ID は重複しない`);
   checked++;
 }

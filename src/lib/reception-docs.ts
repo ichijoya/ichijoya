@@ -1,9 +1,10 @@
 import "server-only";
-import type { CapturedDocument, Channel, Database, StoreId } from "@/lib/db/types";
+import type { CapturedDocument, Channel, Database, Inquiry, StoreId } from "@/lib/db/types";
 import { addAudit, nowIso } from "@/lib/db/store";
 import { phoneDigits } from "@/lib/customer-contacts";
 import { aiIntakeSettings } from "@/lib/ai-intake";
 import { RECEPTION_SOURCE_LABEL, receptionTitle, type ReceptionMeta, type ReceptionSource } from "@/lib/reception";
+import { createReceptionInquiry } from "@/lib/reception-inquiry";
 import type { ReceptionRead } from "@/lib/ai/reception";
 
 /**
@@ -54,11 +55,15 @@ export function newReceptionDoc(p: { id: string; uploadedBy: string; storeId: St
   };
 }
 
-/** 受付を登録して変更履歴に書く (mutate の中で呼ぶ) */
-export function pushReceptionDoc(db: Database, doc: CapturedDocument, userId: string) {
+/**
+ * 受付を取り込み、その場で問い合わせ一覧に入れる (mutate の中で呼ぶ)。どの経路 (写真・話して入力・録音・電話のシステム・メール・LINE) もここを通る
+ * (お客様のご要望 2026-12-30: すべて問い合わせ一覧に登録する。src/lib/reception-inquiry.ts)。写真は先に attachments に入れておく
+ */
+export function pushReceptionDoc(db: Database, doc: CapturedDocument, userId: string): Inquiry {
   db.documents.push(doc);
   const fields = doc.extracted ?? {};
   addAudit(db, { userId, action: "create", entity: "document", entityId: doc.id, entityLabel: doc.fileName, summary: `受付を取込 (${RECEPTION_SOURCE_LABEL[(fields._source as ReceptionSource) ?? "text"]} / ${providerLabel(fields._provider)}${fields._error ? `: ${fields._error}` : ""} / ${receptionTitle(fields as never)})`, storeId: doc.storeId });
+  return createReceptionInquiry(db, doc, userId);
 }
 
 /**

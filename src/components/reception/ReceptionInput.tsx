@@ -33,7 +33,7 @@ export function ReceptionInput({
 }: {
   action: (formData: FormData) => Promise<void>;
   stores: { id: StoreId; name: string }[];
-  /** 受付の店舗 (受付を見られる店舗。担当店舗は読み取りのあとの確認の画面で選ぶ) */
+  /** 受け付けた店舗 (担当店舗は読み取りのあとの登録の画面で選ぶ) */
   defaultStoreId: StoreId;
   canChooseStore: boolean;
   aiEnabled: boolean;
@@ -42,18 +42,18 @@ export function ReceptionInput({
   voice: boolean;
   /** 顧客の画面から開いたときのお客様 (お客様が決まっている。お客様のご要望 2026-11-24「■6」) */
   customer?: { id: string; name: string };
-  /** 案件の画面の「この案件に問い合わせを追加」から開いたときの案件 (確認の画面で「この案件に問い合わせを追加」を選んだ状態にする) */
+  /** 案件の画面の「この案件に問い合わせを追加」から開いたときの案件 (登録の画面で「この案件に問い合わせを追加」を選んだ状態にする) */
   caseId?: string;
-  /** 入口の初期値 (URL の channel。確認の画面で選び直せる) */
+  /** 入口の初期値 (URL の channel。登録の画面で選び直せる) */
   defaultChannel?: Channel;
 }) {
   const [tab, setTab] = useState<Tab>("photo");
   const choose = (t: Tab) => setTab(t);
-  // 入口・媒体・担当店舗は読み取りのあとの確認の画面で 1 回だけ選ぶ (お客様のご要望 2026-11-26「■2」)。ここでは初期値だけ送る
+  // 入口・媒体・担当店舗は読み取りのあとの登録の画面で 1 回だけ選ぶ (お客様のご要望 2026-11-26「■2」)。ここでは初期値だけ送る
   const preset = { channel: defaultChannel, storeId: defaultStoreId, ...(customer ? { customerId: customer.id } : {}), ...(caseId ? { caseId } : {}) };
   const later = (
     <p className="text-[11px] leading-relaxed text-ink-3" data-testid="reception-later-note">
-      入口・媒体 (当社を知ったきっかけ)・担当店舗は、読み取ったあとの確認の画面で選びます (住所から担当店舗を自動で選びます)。
+      読み取った内容は問い合わせ一覧に入ります。次の画面で確かめて「登録する」を押してください。
     </p>
   );
   return (
@@ -91,7 +91,7 @@ export function ReceptionInput({
             sample: "サンプルのメモで試す",
             drop: "手書きのメモを撮影してください",
             dropNote: "用紙全体が写るように、明るい場所で撮影してください (写真は自動で縮小)",
-            note: aiEnabled ? "AI がお名前・住所・電話・用件を読み取ります。同じ住所のお客様・進行中の案件があれば、次の画面で「このお客様に紐付ける」を押すだけで登録できます。" : "AI に接続していないため、写真の読み取りはできません。内容を入力して登録してください。",
+            note: aiEnabled ? "AI がお名前・住所・電話・用件を読み取ります。登録済みのお客様なら、次の画面で候補に出ます。" : "AI に接続していないため、写真の読み取りはできません。内容を入力して登録してください。",
           }}
         />
       )}
@@ -161,7 +161,7 @@ function TextInput({ action, preset, voice }: { action: (formData: FormData) => 
       {rec.error && <p role="alert" className="rounded-lg bg-critical-soft px-3 py-2 text-xs text-critical-ink">{rec.error}</p>}
       <textarea name="text" value={text} onChange={(e) => setText(e.target.value)} rows={7} placeholder={PLACEHOLDER} className="field min-h-[9rem]" />
       <button type="submit" disabled={pending || recording || text.trim().length < 4} className="inline-flex h-11 w-full items-center justify-center rounded-lg bg-accent text-sm font-medium text-white hover:bg-accent-hover disabled:opacity-60">
-        {pending ? "AI が内容を読み取り中… (5〜15 秒)" : "読み取って受付に入れる"}
+        {pending ? "AI が内容を読み取り中… (5〜15 秒)" : "読み取って登録へ進む"}
       </button>
     </form>
   );
@@ -172,7 +172,7 @@ function AudioInput({ preset, voice }: { preset: Preset; voice: boolean }) {
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  if (!voice) return <p className="rounded-lg bg-subtle px-3 py-3 text-xs text-ink-2">録音の文字起こしには OpenAI の API キーが必要です (設定 → 外部連携・AI)。キーを設定すると、録音のファイルを選ぶだけで受付に入れられます。</p>;
+  if (!voice) return <p className="rounded-lg bg-subtle px-3 py-3 text-xs text-ink-2">録音の文字起こしには OpenAI の API キーが必要です (設定 → 外部連携・AI)。キーを設定すると、録音のファイルを選ぶだけで登録できます。</p>;
   async function send() {
     const f = ref.current?.files?.[0];
     if (!f) return;
@@ -187,7 +187,7 @@ function AudioInput({ preset, voice }: { preset: Preset; voice: boolean }) {
       const res = await fetch("/api/reception/audio", { method: "POST", body: fd });
       const body = (await res.json().catch(() => null)) as { href?: string; error?: string } | null;
       if (!res.ok || !body?.href) throw new Error(body?.error ?? "録音を読み取れませんでした。");
-      // 案件の画面から開いたときは、確認の画面で「この案件に問い合わせを追加」を選んだ状態にする
+      // 案件の画面から開いたときは、登録の画面で「この案件に問い合わせを追加」を選んだ状態にする
       window.location.assign(preset.caseId ? `${body.href}${body.href.includes("?") ? "&" : "?"}caseId=${encodeURIComponent(preset.caseId)}` : body.href);
     } catch (err) {
       setError((err as Error).message);
@@ -204,9 +204,9 @@ function AudioInput({ preset, voice }: { preset: Preset; voice: boolean }) {
       <input ref={ref} type="file" accept="audio/*,.mp3,.wav,.m4a,.webm,.ogg,.aac,.flac" className="hidden" onChange={(e) => setName(e.target.files?.[0]?.name ?? "")} />
       {error && <p role="alert" className="rounded-lg bg-critical-soft px-3 py-2 text-xs text-critical-ink">{error}</p>}
       <button type="button" onClick={send} disabled={!name || busy} className="inline-flex h-11 w-full items-center justify-center rounded-lg bg-accent text-sm font-medium text-white hover:bg-accent-hover disabled:opacity-60">
-        {busy ? "文字にして読み取り中… (1 分の録音で 15〜30 秒)" : "文字にして受付に入れる"}
+        {busy ? "文字にして読み取り中… (1 分の録音で 15〜30 秒)" : "文字にして登録へ進む"}
       </button>
-      <p className="text-[11px] leading-relaxed text-ink-3">録音のファイルはこのシステムに保存しません (文字起こしだけを受付に残します)。</p>
+      <p className="text-[11px] leading-relaxed text-ink-3">録音のファイルはこのシステムに保存しません (文字起こしだけを残します)。</p>
     </div>
   );
 }

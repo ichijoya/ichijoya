@@ -9,6 +9,7 @@ import { triggerTrialReset } from "@/lib/hr/trial-reset-run";
 import { triggerSharedTableReminders } from "@/lib/shared-tables/reminders-run";
 import { triggerGoogleReviews } from "@/lib/google/business-reviews";
 import { triggerRequestAutoClose } from "@/lib/request-autoclose-run";
+import { triggerReceptionInquiries } from "@/lib/reception-inquiry";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -33,5 +34,7 @@ export async function GET() {
   triggerGoogleReviews();
   // 案件の対応が済んだ依頼を完了にする (1 分に 1 回まで。要対応から消える。お客様のご要望 2026-12-11「■3」。src/lib/request-autoclose.ts)
   triggerRequestAutoClose();
+  // 以前の「確認待ち」のまま残っている受付を問い合わせ一覧に入れる (1 分に 1 回まで。なければ何もしない。src/lib/reception-inquiry.ts)
+  triggerReceptionInquiries();
   return NextResponse.json(liveSignature(user), { headers: { "Cache-Control": "private, no-store" } });
 }

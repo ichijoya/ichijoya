@@ -4,7 +4,7 @@ import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, use
 import Link from "@/components/ui/Link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { ANNOUNCE_INIT, freshNotices, keysViewedAt, noticeToasts, unseenCount } from "@/lib/notify-seen";
-import { addSeen, dropLegacyRead, seenSnapshot, subscribeSeen } from "./seen-store";
+import { addSeen, announceStorageKey, dropLegacyRead, seenSnapshot, seenStorageKey, subscribeSeen } from "./seen-store";
 import clsx from "clsx";
 import {
   ACCENT_BUTTON,
@@ -332,7 +332,7 @@ export function AppShell({
   const [lastPath, setLastPath] = useState(pathname);
   // 確認済みの記録 (ヘッダーの数字は確認していない記録の数だけ。src/lib/notify-seen.ts・seen-store.ts)。
   // サーバーと最初の表示は null (= 読み込む前。保存した確認済みを反映する前の数字を一瞬出さない)
-  const storageKey = `ichijoya:seen:${user.id}`;
+  const storageKey = seenStorageKey(user.id);
   const subscribe = useCallback((onChange: () => void) => subscribeSeen(storageKey, onChange), [storageKey]);
   const seenSnap = useSyncExternalStore<ReadonlySet<string> | null>(subscribe, () => seenSnapshot(storageKey), () => null);
   const seenReady = seenSnap !== null;
@@ -459,7 +459,7 @@ export function AppShell({
 
   // 新しく届いた通知を画面の右上にトーストで知らせる (1 つの通知は 1 回だけ。知らせたキーはブラウザーに覚える。
   // 確認済みの記録は知らせない。このブラウザーで初めてのときは、今ある通知を覚えるだけ。src/lib/notify-seen.ts の freshNotices)
-  const announceKey = `ichijoya:announced:${user.id}`;
+  const announceKey = announceStorageKey(user.id);
   useEffect(() => {
     if (!seenReady) return;
     const items = notifications.map((n) => ({ ...n, keys: n.keys ?? [`n:${n.kind}|${n.href}|${n.title}`] }));

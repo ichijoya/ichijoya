@@ -1,15 +1,16 @@
 import "server-only";
-import type { AttachmentParent, Database, StoreId } from "@/lib/db/types";
+import type { AttachmentParent, Database, Inquiry, StoreId } from "@/lib/db/types";
 import { addAudit, nowIso } from "@/lib/db/store";
 import { isPendingReception, receptionFieldsOf, receptionMetaOf, ruleReception } from "@/lib/reception";
 import { newReceptionDoc, pushReceptionDoc } from "@/lib/reception-docs";
+import { createReceptionInquiry, inquiryOfReception, refreshReceptionInquiry } from "@/lib/reception-inquiry";
 
 /**
- * 未登録のお客様からの LINE (お客様のご要望 2026-12-23「■4」「■5」)
+ * 未登録のお客様からの LINE (お客様のご要望 2026-12-23「■4」「■5」・2026-12-30)
  * ------------------------------------------------------------
- * - 問い合わせを本部で自動登録せず、問合せ登録の確認待ちに入れる (担当店舗は確認の画面で選ぶ)
- * - 同じお客様の続きのメッセージは、同じ受付 (または登録済みの問い合わせ) にまとめる
- * - 受付を閉じたあとのメッセージは、新しい確認待ちにする
+ * - 届いた時点で問い合わせ一覧に入れる (未対応。src/lib/reception-inquiry.ts)。担当店舗は登録の画面で選ぶ (それまで本部)
+ * - 同じお客様の続きのメッセージは、同じ問い合わせにまとめる (登録の途中なら登録の画面の内容にも足す)
+ * - 問い合わせが終わった (完了・対応済み・削除) あとのメッセージは、新しい問い合わせにする
  */
 
 const SYSTEM_USER = "system";
@@ -35,23 +36,30 @@ export interface LineTalkRecord {
   from: string;
   ref: string;
   storeId: StoreId;
-  mediaParentType: Extract<AttachmentParent, "inquiry" | "document">;
+  mediaParentType: Extract<AttachmentParent, "inquiry">;
   mediaParentId: string;
 }
 
-/** 未登録の LINE を確認待ちの受付に入れる・続きを追記する (mutate の中で呼ぶ) */
+const recordOf = (inq: Inquiry): LineTalkRecord => ({ from: "LINE のお客様 (未登録)", ref: `問い合わせ ${inq.number}`, storeId: inq.storeId, mediaParentType: "inquiry", mediaParentId: inq.id });
+
+/** 未登録の LINE を問い合わせ一覧に入れる・続きを追記する (mutate の中で呼ぶ) */
 export function recordUnregisteredLine(db: Database, p: { userId: string; msgId: string; at: string; text: string; plain: string; fileName?: string }): LineTalkRecord {
   const stamp = p.at.slice(0, 16).replace("T", " ");
   const id = lineReceptionDocId(p.userId);
   const existing = db.documents.find((d) => d.id === id && d.kind === "reception");
-  if (existing && isPendingReception(existing)) {
+  const linked = existing ? inquiryOfReception(db, existing) : undefined;
+  // 登録の途中の問い合わせ (まだ一覧に入れていない以前の受付も) に続きを足す
+  if (existing && isPendingReception(existing) && (!linked || (!linked.deleted && (linked.status === "new" || linked.status === "in_progress")))) {
     appendLineToReception(existing, stamp, p.text, p.plain);
     addAudit(db, { userId: SYSTEM_USER, action: "update", entity: "document", entityId: existing.id, entityLabel: existing.fileName, summary: "LINE の続きのメッセージを受付に追記", storeId: existing.storeId });
-    return { from: "LINE のお客様 (未登録)", ref: "問合せ登録の確認待ち", storeId: existing.storeId, mediaParentType: "document", mediaParentId: existing.id };
+    const inq = createReceptionInquiry(db, existing, SYSTEM_USER);
+    refreshReceptionInquiry(db, existing);
+    return recordOf(inq);
   }
-  const body = `${p.text}\n\nLINE ユーザー ID: ${p.userId} (お客様を登録するときは、確認の画面でお客様に紐付けるか新規登録してください。担当店舗もこの画面で選びます)`;
+  const body = `${p.text}\n\nLINE ユーザー ID: ${p.userId}`;
   const read = { fields: ruleReception(body), provider: "rules" as const, model: "", warnings: ["LINE から届いた内容です。お名前・担当店舗を確かめてから登録してください。"], confidence: 0.4, ms: 0 };
   if (existing) {
+    // 前の問い合わせは終わっている (登録済み・対応済み・削除): 新しい問い合わせにする
     existing.status = "extracted";
     existing.uploadedAt = nowIso();
     existing.storeId = "hq";
@@ -69,13 +77,18 @@ export function recordUnregisteredLine(db: Database, p: { userId: string; msgId:
     };
     existing.linkedType = undefined;
     existing.linkedId = undefined;
-    addAudit(db, { userId: SYSTEM_USER, action: "create", entity: "document", entityId: existing.id, entityLabel: existing.fileName, summary: "LINE から届いた内容を問合せ登録の確認待ちに入れました", storeId: "hq" });
-    return { from: "LINE のお客様 (未登録)", ref: "問合せ登録の確認待ち", storeId: "hq", mediaParentType: "document", mediaParentId: existing.id };
+    addAudit(db, { userId: SYSTEM_USER, action: "create", entity: "document", entityId: existing.id, entityLabel: existing.fileName, summary: "LINE から届いた内容を取り込みました", storeId: "hq" });
+    return recordOf(createReceptionInquiry(db, existing, SYSTEM_USER));
   }
   const doc = newReceptionDoc({ id, uploadedBy: SYSTEM_USER, storeId: "hq", source: "line", channel: "line", fileName: `LINE の受付 ${stamp}`, text: body, read });
   doc.extracted = { ...(doc.extracted ?? {}), _lineUserId: p.userId, _reg: { media: "sns" } };
-  pushReceptionDoc(db, doc, SYSTEM_USER);
-  return { from: "LINE のお客様 (未登録)", ref: "問合せ登録の確認待ち", storeId: "hq", mediaParentType: "document", mediaParentId: doc.id };
+  return recordOf(pushReceptionDoc(db, doc, SYSTEM_USER));
+}
+
+/** 対応中の問い合わせに続きのメッセージを足したとき、登録の途中なら登録の画面の内容にも足す (mutate の中で呼ぶ) */
+export function appendLineToOpenReception(db: Database, inquiryId: string, p: { at: string; text: string; plain: string }) {
+  const doc = db.documents.find((d) => d.linkedId === inquiryId && d.linkedType === "inquiry" && isPendingReception(d));
+  if (doc) appendLineToReception(doc, p.at.slice(0, 16).replace("T", " "), p.text, p.plain);
 }
 
 function appendLineToReception(doc: { extracted?: Record<string, unknown> | null }, stamp: string, text: string, plain: string) {
